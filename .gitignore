@@ -1,0 +1,21 @@
+/target
+**/target
+
+# Cargo lockfiles are usually omitted for library-style crates and examples here.
+/Cargo.lock
+
+# Local editor and OS noise.
+.DS_Store
+.idea/
+.vscode/
+.direnv/
+*.log
+*.swp
+*.swo
+
+docs/
+settings.local.json
+CLAUDE.md
+
+# Example bake outputs.
+*.ppm
