@@ -34,6 +34,10 @@ pub struct UnwrapOptions {
     /// Leave a half-texel border so bilinear filtering at a chart edge stays
     /// inside the chart.
     pub bilinear: bool,
+    /// How far xatlas grows a chart before cutting a new one. Higher values give
+    /// fewer, larger charts (so fewer seams, but more distortion); lower values
+    /// give more, flatter charts. xatlas' default is `2.0`.
+    pub max_chart_cost: f32,
 }
 
 impl Default for UnwrapOptions {
@@ -44,6 +48,7 @@ impl Default for UnwrapOptions {
             padding: 1,
             max_chart_size: 0,
             bilinear: true,
+            max_chart_cost: 2.0,
         }
     }
 }
@@ -182,6 +187,7 @@ pub fn unwrap(input: &UnwrapInput, opts: &UnwrapOptions) -> Result<UnwrapResult,
         // seams, do not treat the input as authored UVs.
         use_input_mesh_uvs: false,
         fix_winding: true,
+        max_cost: opts.max_chart_cost,
         ..Default::default()
     };
     let pack_opts = PackOptions {
