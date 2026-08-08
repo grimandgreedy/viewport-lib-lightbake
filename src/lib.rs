@@ -34,6 +34,7 @@
 
 pub mod denoise;
 pub mod encode;
+pub mod stitch;
 mod unwrap;
 
 pub use encode::Encoding;
