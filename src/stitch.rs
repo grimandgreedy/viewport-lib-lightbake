@@ -54,7 +54,12 @@ pub struct StitchParams {
 
 impl Default for StitchParams {
     fn default() -> Self {
-        StitchParams { iterations: 400, data_weight: 0.01, smoothness: 1.0, seam_weight: 12.0 }
+        StitchParams {
+            iterations: 400,
+            data_weight: 0.01,
+            smoothness: 1.0,
+            seam_weight: 12.0,
+        }
     }
 }
 
@@ -129,7 +134,10 @@ pub fn stitch(
         // sharing an in-chart edge).
         let mut distinct: Vec<([f32; 2], [f32; 2])> = Vec::new();
         for &p in pairs {
-            if !distinct.iter().any(|q| uv_close(q.0, p.0) && uv_close(q.1, p.1)) {
+            if !distinct
+                .iter()
+                .any(|q| uv_close(q.0, p.0) && uv_close(q.1, p.1))
+            {
                 distinct.push(p);
             }
         }
@@ -148,7 +156,9 @@ pub fn stitch(
             let pb = lerp_uv(b.0, b.1, t);
             let ta = bilinear_tap(pa, width, height, w, h, &covered);
             let tb = bilinear_tap(pb, width, height, w, h, &covered);
-            let (Some(ta), Some(tb)) = (ta, tb) else { continue };
+            let (Some(ta), Some(tb)) = (ta, tb) else {
+                continue;
+            };
             // Row = sqrt(sw) * (side_a - side_b).
             let mut entries: Vec<(usize, f32)> = Vec::with_capacity(ta.len() + tb.len());
             let s = sw.sqrt();
@@ -238,7 +248,17 @@ pub fn stitch(
         let o: Vec<f32> = texel_of.iter().map(|&i| radiance[i][ch]).collect();
         let lo = laplacian(&neighbours, &o);
         let b: Vec<f32> = (0..nv).map(|i| mu * lo[i] + lambda * o[i]).collect();
-        let x = conjugate_gradient(&rows, &neighbours, &diag, lambda, mu, &b, &o, params.iterations as usize, nv);
+        let x = conjugate_gradient(
+            &rows,
+            &neighbours,
+            &diag,
+            lambda,
+            mu,
+            &b,
+            &o,
+            params.iterations as usize,
+            nv,
+        );
         for (v, &i) in texel_of.iter().enumerate() {
             out[i][ch] = x[v];
         }
@@ -299,7 +319,15 @@ fn conjugate_gradient(
     };
     // Jacobi preconditioner: z = r / diag.
     let precond = |r: &[f32]| -> Vec<f32> {
-        (0..nv).map(|i| if diag[i] > 1e-20 { r[i] / diag[i] } else { r[i] }).collect()
+        (0..nv)
+            .map(|i| {
+                if diag[i] > 1e-20 {
+                    r[i] / diag[i]
+                } else {
+                    r[i]
+                }
+            })
+            .collect()
     };
 
     let mut x = x0.to_vec();

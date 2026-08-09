@@ -34,8 +34,16 @@
 
 pub mod denoise;
 pub mod encode;
+pub mod pack;
+pub mod scene;
 pub mod stitch;
 mod unwrap;
 
 pub use encode::Encoding;
+pub use pack::{SceneAtlasItem, SceneAtlasLayout, ScenePlacement, pack_scene_atlas};
+pub use scene::{
+    BakeControl, BakeGeometry, BakeProgress, BakeStage, BakedObject, GiBake, PreparedObject,
+    PreparedSceneBake, SceneBake, SceneBakeObject, SceneBakeOptions, SceneBakePasses, TexelGbuffer,
+    bake_scene, bake_scene_prepared, bake_scene_prepared_with_progress, bake_scene_with_progress,
+};
 pub use unwrap::{UnwrapError, UnwrapInput, UnwrapOptions, UnwrapResult, unwrap};
