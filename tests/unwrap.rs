@@ -1,4 +1,4 @@
-use viewport_lib_bake::{UnwrapError, UnwrapInput, UnwrapOptions, unwrap};
+use viewport_lib_lightbake::{UnwrapError, UnwrapInput, UnwrapOptions, unwrap};
 
 /// Axis-aligned unit cube centred at the origin: 8 shared corners, 12 triangles.
 fn cube() -> (Vec<[f32; 3]>, Vec<u32>) {

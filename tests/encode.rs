@@ -1,4 +1,4 @@
-use viewport_lib_bake::encode::{
+use viewport_lib_lightbake::encode::{
     Encoding, encode, encode_dominant_direction, encode_non_directional,
 };
 use viewport_lib_io::LightmapEncoding;

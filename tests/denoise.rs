@@ -1,4 +1,4 @@
-use viewport_lib_bake::denoise::{DenoiseParams, denoise, dilate};
+use viewport_lib_lightbake::denoise::{DenoiseParams, denoise, dilate};
 
 /// A flat covered atlas laid out on a regular grid (all coplanar, one normal),
 /// so the guide never blocks the filter. Positions use `spacing` world units.

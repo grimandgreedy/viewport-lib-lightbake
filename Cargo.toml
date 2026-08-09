@@ -1,12 +1,12 @@
 [package]
-name = "viewport-lib-bake"
+name = "viewport-lib-lightbake"
 version = "0.1.0"
 edition = "2024"
 description = "Offline lightmap bake tools for viewport-lib: UV1 unwrap and atlas packing via xatlas"
 readme = "README.md"
 license = "GPL-3.0-only"
-repository = "https://github.com/grimandgreedy/viewport-lib-bake"
-homepage = "https://github.com/grimandgreedy/viewport-lib-bake"
+repository = "https://github.com/grimandgreedy/viewport-lib-lightbake"
+homepage = "https://github.com/grimandgreedy/viewport-lib-lightbake"
 keywords = ["3d", "lightmap", "bake", "uv", "xatlas"]
 categories = ["graphics", "rendering"]
 rust-version = "1.85"
@@ -16,7 +16,7 @@ xatlas-rs-v2 = "0.1.4"
 # The neutral LightmapData the encode stage produces: a GPU-agnostic interchange
 # type shared with the importer side. default-features off keeps the file-format
 # loaders out; only the neutral data types are needed.
-viewport-lib-io = { path = "../viewport-lib-io", default-features = false }
+viewport-lib-io = { version = "0.3.0", path = "../viewport-lib-io", default-features = false }
 
 # The end-to-end proof example ties this crate's unwrap to viewport-lib's texel
 # G-buffer pass and GI bake solve, so it needs the renderer (a wgpu leg + the

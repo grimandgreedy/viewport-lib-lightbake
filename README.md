@@ -1,4 +1,4 @@
-# `viewport-lib-bake`
+# `viewport-lib-lightbake`
 
 Offline lightmap bake tools for applications built on `viewport-lib`.
 
@@ -15,7 +15,7 @@ surface into charts, parameterises each, and packs them into one or more atlas
 pages.
 
 ```rust
-use viewport_lib_bake::{unwrap, UnwrapInput, UnwrapOptions};
+use viewport_lib_lightbake::{unwrap, UnwrapInput, UnwrapOptions};
 
 let input = UnwrapInput {
     positions: &positions,   // &[[f32; 3]]
@@ -69,7 +69,3 @@ cargo run --release --example lightmap_bake
 Building pulls xatlas' vendored C++ source, so a C++ compiler is required (the
 `xatlas-rs-v2` build uses `cc` and `bindgen`). No git submodules or system
 libraries are needed.
-
-## License
-
-GPL-3.0-only.

@@ -13,7 +13,7 @@
 //! those points and stores radiance back into the atlas.
 //!
 //! ```no_run
-//! use viewport_lib_bake::{unwrap, UnwrapInput, UnwrapOptions};
+//! use viewport_lib_lightbake::{unwrap, UnwrapInput, UnwrapOptions};
 //!
 //! let positions = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]];
 //! let indices = [0u32, 1, 2, 0, 2, 3];

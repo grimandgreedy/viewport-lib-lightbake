@@ -2,7 +2,7 @@
 //! wrap (coincident positions, distinct vertices), and leaves a single-chart
 //! atlas untouched.
 
-use viewport_lib_bake::stitch::{StitchGeometry, StitchParams, stitch};
+use viewport_lib_lightbake::stitch::{StitchGeometry, StitchParams, stitch};
 
 struct Geom {
     positions: Vec<[f32; 3]>,
