@@ -1,0 +1,34 @@
+# Changelog
+
+All notable changes to this project will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+## [0.1.0] - 2026-08-10
+
+Initial release. Offline lightmap bake tools for viewport-lib: the CPU-side steps
+around a bake (UV1 unwrap, denoise, seam stitch, encode), plus scene bake
+orchestration that drives viewport-lib's GPU texel G-buffer and GI solve.
+
+### Added
+- `unwrap`: xatlas-backed UV1 unwrap (`UnwrapInput`, `UnwrapOptions`,
+  `UnwrapResult`). Returns a re-indexed mesh whose UV1 is a unique,
+  non-overlapping atlas, with a per-vertex `xref` back to the source vertex so
+  other attributes (UV0, colour, tangents) can be gathered onto the unwrapped
+  mesh. `UnwrapOptions::max_chart_cost` tunes chart splitting.
+- `pack`: a shared atlas packer (`pack_scene_atlas`, `SceneAtlasItem`,
+  `ScenePlacement`) for baking a whole scene into one set of atlas pages.
+- `scene`: scene bake orchestration (`bake_scene_prepared`, `PreparedObject`,
+  `SceneBakeOptions`, `SceneBakePasses`, `BakeGeometry`, `TexelGbuffer`,
+  `GiBake`) with progress reporting, calling back into viewport-lib for the GPU
+  passes.
+- `denoise`: edge-aware guided denoise (`denoise`, `clean`, `DenoiseParams`)
+  plus chart-edge dilation (`dilate`) so bilinear sampling never reads the
+  gutter.
+- `stitch`: position-welded Poisson seam stitching across chart boundaries
+  (`stitch`, `StitchGeometry`, `StitchParams`).
+- `encode`: pack a cleaned atlas into a neutral `viewport_lib_io::LightmapData`,
+  non-directional or dominant-direction (`encode`, `Encoding`).
