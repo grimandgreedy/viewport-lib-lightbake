@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `scene`: incremental re-bake (`rebake_scene_prepared`,
+  `rebake_scene_prepared_with_progress`). Given a prior `PreparedSceneBake` and
+  the same objects, re-solve only the objects named in `changed` and blit their
+  new radiance into their existing atlas rectangles. The packing is not re-run,
+  so placements, page size, and layer count are unchanged and every unchanged
+  object keeps its pixels; `set_scene_lightmap` arguments stay valid. Progress
+  and cancellation match the full bake.
+
 ## [0.1.0] - 2026-08-10
 
 Initial release. Offline lightmap bake tools for viewport-lib: the CPU-side steps

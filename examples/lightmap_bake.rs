@@ -20,10 +20,10 @@ use viewport_lib::bake::{TexelGeometry, rasterize_texel_gbuffer};
 use viewport_lib::raytrace::{
     RtLight, RtMaterial, RtScene, RtSettings, TexelSurfaces, bake_lightmap_directional,
 };
+use viewport_lib_io::LightmapEncoding;
 use viewport_lib_lightbake::denoise::{DenoiseParams, clean};
 use viewport_lib_lightbake::encode::{Encoding, encode};
 use viewport_lib_lightbake::{UnwrapInput, UnwrapOptions, unwrap};
-use viewport_lib_io::LightmapEncoding;
 
 const ATLAS: u32 = 256;
 
@@ -125,6 +125,7 @@ fn main() {
             samples: 48,
             max_bounces: 4,
             denoise: false,
+            seed: 0,
         },
     );
     let (mean, peak) = irradiance_stats(&bake.irradiance);

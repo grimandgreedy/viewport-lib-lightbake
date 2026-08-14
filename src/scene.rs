@@ -14,7 +14,7 @@
 use crate::denoise::{DenoiseParams, denoise, dilate};
 use crate::encode::encode_non_directional;
 use crate::stitch::{StitchGeometry, StitchParams, stitch};
-use crate::{SceneAtlasItem, UnwrapInput, UnwrapOptions, pack_scene_atlas, unwrap};
+use crate::{SceneAtlasItem, ScenePlacement, UnwrapInput, UnwrapOptions, pack_scene_atlas, unwrap};
 
 /// One object to bake. Local geometry plus a world transform; UV1 is produced by
 /// the unwrap inside [`bake_scene`], so the caller does not supply it.
@@ -213,6 +213,180 @@ pub struct PreparedSceneBake {
     pub placements: Vec<crate::ScenePlacement>,
 }
 
+/// Bake one prepared object down to its radiance atlas (`E / pi`): rasterise its
+/// texel G-buffer, solve GI, then denoise / stitch / dilate / encode. Returns
+/// `(width, height, radiance)`. Shared by the full bake and the incremental
+/// re-bake so both produce identical per-object output.
+fn bake_one_object(
+    obj: &PreparedObject<'_>,
+    passes: &mut dyn SceneBakePasses,
+    opts: &SceneBakeOptions,
+) -> (u32, u32, Vec<f32>) {
+    let inv_pi = 1.0 / std::f32::consts::PI;
+    let (w, h) = (obj.width, obj.height);
+    let gbuf = passes.texel_gbuffer(
+        &BakeGeometry {
+            positions: obj.positions,
+            normals: obj.normals,
+            uv1: obj.uv1,
+            indices: obj.indices,
+            model: obj.model,
+        },
+        w,
+        h,
+    );
+    let gi = passes.solve_gi(&gbuf);
+
+    // CPU cleanup: denoise (optional), stitch chart seams, dilate the gutter,
+    // encode.
+    let raw: Vec<[f32; 4]> = gi
+        .irradiance
+        .chunks_exact(4)
+        .map(|c| [c[0], c[1], c[2], c[3]])
+        .collect();
+    let denoised = if opts.denoise {
+        denoise(
+            &raw,
+            &gbuf.world_pos,
+            &gbuf.world_normal,
+            w,
+            h,
+            &DenoiseParams::default(),
+        )
+    } else {
+        raw
+    };
+    let stitched = stitch(
+        &denoised,
+        w,
+        h,
+        &StitchGeometry {
+            positions: obj.positions,
+            uv1: obj.uv1,
+            indices: obj.indices,
+        },
+        &StitchParams::default(),
+    );
+    let cleaned = dilate(&stitched, w, h, 6);
+    let lm = encode_non_directional(w, h, &cleaned);
+
+    let mut radiance = vec![0.0f32; (w * h) as usize * 4];
+    for (t, px) in lm.radiance().iter().enumerate() {
+        if px[3] <= 0.5 {
+            continue;
+        }
+        radiance[t * 4] = px[0] * inv_pi;
+        radiance[t * 4 + 1] = px[1] * inv_pi;
+        radiance[t * 4 + 2] = px[2] * inv_pi;
+        radiance[t * 4 + 3] = 1.0;
+    }
+    (w, h, radiance)
+}
+
+/// Blit one object's `(src_w, src_h)` radiance into its rectangle of the shared
+/// atlas (`page` x `page` per layer). Clamped to the placement rectangle, so an
+/// object slightly larger than its slot is cropped rather than overrunning.
+fn blit_object(
+    atlas: &mut [f32],
+    page: u32,
+    pl: &ScenePlacement,
+    src_w: u32,
+    src_h: u32,
+    rad: &[f32],
+) {
+    let bw = src_w.min(pl.width);
+    let bh = src_h.min(pl.height);
+    for row in 0..bh {
+        for col in 0..bw {
+            let s = ((row * src_w + col) * 4) as usize;
+            let d = (((pl.layer * page * page) + (pl.y + row) * page + (pl.x + col)) * 4) as usize;
+            atlas[d..d + 4].copy_from_slice(&rad[s..s + 4]);
+        }
+    }
+}
+
+/// Re-bake only the objects that changed, reusing a prior bake's atlas layout.
+///
+/// Given a [`PreparedSceneBake`] from a previous [`bake_scene_prepared`] and the
+/// same objects (index-parallel to `prior.placements`), re-solve just the
+/// `changed` objects and blit their new radiance into their existing atlas
+/// rectangles; every other object keeps its prior pixels. The packing is not
+/// re-run, so placements, page size, and layer count are unchanged: `set_scene_lightmap`
+/// arguments stay valid and only the atlas contents move.
+///
+/// This is the incremental path for editing a large scene: when one object moves
+/// or its material changes, re-bake it (and any object whose lighting it
+/// affects, since `solve_gi` integrates against the whole current scene) instead
+/// of the entire level. A changed object should keep its atlas size (`width` /
+/// `height`); if it grew, the blit is cropped to its prior rectangle.
+pub fn rebake_scene_prepared(
+    prior: &PreparedSceneBake,
+    objects: &[PreparedObject<'_>],
+    changed: &[usize],
+    passes: &mut dyn SceneBakePasses,
+    opts: &SceneBakeOptions,
+) -> PreparedSceneBake {
+    rebake_scene_prepared_with_progress(prior, objects, changed, passes, opts, &mut |_| {
+        BakeControl::Continue
+    })
+    .expect("a never-cancelling re-bake cannot be cancelled")
+}
+
+/// [`rebake_scene_prepared`] with progress reporting and cancellation.
+///
+/// `progress` fires [`BakeStage::Baked`] once per re-baked object (its `object`
+/// is the object's index in `objects`) and [`BakeStage::Packed`] once at the end;
+/// `total` is the whole object count, not the changed count. Returning
+/// [`BakeControl::Cancel`] stops and returns `None`, leaving the prior bake
+/// untouched (the caller still holds it).
+pub fn rebake_scene_prepared_with_progress(
+    prior: &PreparedSceneBake,
+    objects: &[PreparedObject<'_>],
+    changed: &[usize],
+    passes: &mut dyn SceneBakePasses,
+    opts: &SceneBakeOptions,
+    progress: &mut dyn FnMut(BakeProgress) -> BakeControl,
+) -> Option<PreparedSceneBake> {
+    debug_assert_eq!(
+        objects.len(),
+        prior.placements.len(),
+        "incremental re-bake needs the same objects as the prior bake"
+    );
+    let total = objects.len();
+    let page = prior.page_size;
+    let mut atlas = prior.radiance.clone();
+
+    for &i in changed {
+        if i >= objects.len() {
+            continue;
+        }
+        let (w, h, rad) = bake_one_object(&objects[i], passes, opts);
+        blit_object(&mut atlas, page, &prior.placements[i], w, h, &rad);
+
+        if progress(BakeProgress {
+            object: i,
+            total,
+            stage: BakeStage::Baked,
+        }) == BakeControl::Cancel
+        {
+            return None;
+        }
+    }
+
+    progress(BakeProgress {
+        object: total,
+        total,
+        stage: BakeStage::Packed,
+    });
+
+    Some(PreparedSceneBake {
+        page_size: page,
+        layers: prior.layers,
+        radiance: atlas,
+        placements: prior.placements.clone(),
+    })
+}
+
 /// Bake a set of already-unwrapped objects into one shared lightmap atlas.
 ///
 /// For each object: rasterise its texel G-buffer and solve its GI (both via
@@ -245,70 +419,12 @@ pub fn bake_scene_prepared_with_progress(
     opts: &SceneBakeOptions,
     progress: &mut dyn FnMut(BakeProgress) -> BakeControl,
 ) -> Option<PreparedSceneBake> {
-    let inv_pi = 1.0 / std::f32::consts::PI;
     let total = objects.len();
 
     // Per object: bake and reduce to a radiance atlas. (width, height, E/pi).
     let mut baked: Vec<(u32, u32, Vec<f32>)> = Vec::with_capacity(objects.len());
     for (i, obj) in objects.iter().enumerate() {
-        let (w, h) = (obj.width, obj.height);
-        let gbuf = passes.texel_gbuffer(
-            &BakeGeometry {
-                positions: obj.positions,
-                normals: obj.normals,
-                uv1: obj.uv1,
-                indices: obj.indices,
-                model: obj.model,
-            },
-            w,
-            h,
-        );
-        let gi = passes.solve_gi(&gbuf);
-
-        // CPU cleanup: denoise (optional), stitch chart seams, dilate the gutter,
-        // encode.
-        let raw: Vec<[f32; 4]> = gi
-            .irradiance
-            .chunks_exact(4)
-            .map(|c| [c[0], c[1], c[2], c[3]])
-            .collect();
-        let denoised = if opts.denoise {
-            denoise(
-                &raw,
-                &gbuf.world_pos,
-                &gbuf.world_normal,
-                w,
-                h,
-                &DenoiseParams::default(),
-            )
-        } else {
-            raw
-        };
-        let stitched = stitch(
-            &denoised,
-            w,
-            h,
-            &StitchGeometry {
-                positions: obj.positions,
-                uv1: obj.uv1,
-                indices: obj.indices,
-            },
-            &StitchParams::default(),
-        );
-        let cleaned = dilate(&stitched, w, h, 6);
-        let lm = encode_non_directional(w, h, &cleaned);
-
-        let mut radiance = vec![0.0f32; (w * h) as usize * 4];
-        for (t, px) in lm.radiance().iter().enumerate() {
-            if px[3] <= 0.5 {
-                continue;
-            }
-            radiance[t * 4] = px[0] * inv_pi;
-            radiance[t * 4 + 1] = px[1] * inv_pi;
-            radiance[t * 4 + 2] = px[2] * inv_pi;
-            radiance[t * 4 + 3] = 1.0;
-        }
-        baked.push((w, h, radiance));
+        baked.push(bake_one_object(obj, passes, opts));
 
         if progress(BakeProgress {
             object: i,
@@ -332,17 +448,7 @@ pub fn bake_scene_prepared_with_progress(
     let page = layout.page_size;
     let mut atlas = vec![0.0f32; (page * page) as usize * 4 * layout.layers as usize];
     for (b, pl) in baked.iter().zip(layout.placements.iter()) {
-        let (src_w, _, rad) = (b.0, b.1, &b.2);
-        let bw = src_w.min(pl.width);
-        let bh = b.1.min(pl.height);
-        for row in 0..bh {
-            for col in 0..bw {
-                let s = ((row * src_w + col) * 4) as usize;
-                let d =
-                    (((pl.layer * page * page) + (pl.y + row) * page + (pl.x + col)) * 4) as usize;
-                atlas[d..d + 4].copy_from_slice(&rad[s..s + 4]);
-            }
-        }
+        blit_object(&mut atlas, page, pl, b.0, b.1, &b.2);
     }
 
     // The bake is done; the return value of the final report is ignored (there is
@@ -662,5 +768,111 @@ mod tests {
             passes.next, 1.0,
             "solve_gi must not have run after an unwrap cancel"
         );
+    }
+
+    /// A pre-unwrapped quad with a full-[0,1] UV1, for the prepared / incremental
+    /// paths.
+    fn prepared_quad() -> (Vec<[f32; 3]>, Vec<[f32; 3]>, Vec<[f32; 2]>, Vec<u32>) {
+        (
+            vec![
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [1.0, 1.0, 0.0],
+                [0.0, 1.0, 0.0],
+            ],
+            vec![[0.0, 0.0, 1.0]; 4],
+            vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+            vec![0, 1, 2, 0, 2, 3],
+        )
+    }
+
+    #[test]
+    fn incremental_rebake_updates_only_changed_objects() {
+        let (p, n, uv, i) = prepared_quad();
+        let obj = || PreparedObject {
+            positions: &p,
+            normals: &n,
+            uv1: &uv,
+            indices: &i,
+            width: 32,
+            height: 32,
+            model: glam_identity(),
+        };
+        let objects = vec![obj(), obj(), obj()];
+        let opts = SceneBakeOptions::default();
+
+        // First bake: MockPasses gives object 0 -> 1.0, object 1 -> 2.0, object 2 -> 3.0.
+        let mut passes = MockPasses { next: 1.0 };
+        let base = bake_scene_prepared(&objects, &mut passes, &opts);
+
+        let page = base.page_size;
+        let sample = |bake: &PreparedSceneBake, pl: &ScenePlacement| -> f32 {
+            let x = pl.x + pl.width / 2;
+            let y = pl.y + pl.height / 2;
+            let idx = ((pl.layer * page * page + y * page + x) * 4) as usize;
+            bake.radiance[idx]
+        };
+        let v0 = sample(&base, &base.placements[0]);
+        let v2 = sample(&base, &base.placements[2]);
+        assert!((v0 - 1.0).abs() < 0.2, "object 0 baked ~1.0, got {v0}");
+        assert!((v2 - 3.0).abs() < 0.2, "object 2 baked ~3.0, got {v2}");
+
+        // Re-bake only object 1 with a fresh pass that produces a distinct value.
+        let mut passes2 = MockPasses { next: 9.0 };
+        let re = rebake_scene_prepared(&base, &objects, &[1], &mut passes2, &opts);
+
+        // The atlas layout is reused verbatim.
+        assert_eq!(re.page_size, base.page_size);
+        assert_eq!(re.layers, base.layers);
+        assert_eq!(re.placements, base.placements);
+
+        // Object 1 now carries the new value; objects 0 and 2 keep their prior
+        // pixels bit-for-bit.
+        let r1 = sample(&re, &re.placements[1]);
+        assert!(
+            (r1 - 9.0).abs() < 0.2,
+            "object 1 should be re-baked to ~9.0, got {r1}"
+        );
+        assert_eq!(
+            sample(&re, &re.placements[0]),
+            v0,
+            "unchanged object 0 must keep its pixels"
+        );
+        assert_eq!(
+            sample(&re, &re.placements[2]),
+            v2,
+            "unchanged object 2 must keep its pixels"
+        );
+        // solve_gi ran exactly once (only the changed object).
+        assert_eq!(passes2.next, 10.0);
+    }
+
+    #[test]
+    fn incremental_rebake_can_cancel() {
+        let (p, n, uv, i) = prepared_quad();
+        let obj = || PreparedObject {
+            positions: &p,
+            normals: &n,
+            uv1: &uv,
+            indices: &i,
+            width: 32,
+            height: 32,
+            model: glam_identity(),
+        };
+        let objects = vec![obj(), obj()];
+        let opts = SceneBakeOptions::default();
+        let mut passes = MockPasses { next: 1.0 };
+        let base = bake_scene_prepared(&objects, &mut passes, &opts);
+
+        let mut passes2 = MockPasses { next: 5.0 };
+        let out = rebake_scene_prepared_with_progress(
+            &base,
+            &objects,
+            &[0, 1],
+            &mut passes2,
+            &opts,
+            &mut |_| BakeControl::Cancel,
+        );
+        assert!(out.is_none(), "a cancelled re-bake returns None");
     }
 }
