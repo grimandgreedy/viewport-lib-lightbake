@@ -98,7 +98,7 @@ fn main() {
         &indices,
         Some(&to_vec3(&normals)),
         RtMaterial {
-            base_colour: [0.7, 0.7, 0.7],
+            base_colour: [0.7, 0.7, 0.7].into(),
             ..RtMaterial::default()
         },
     );

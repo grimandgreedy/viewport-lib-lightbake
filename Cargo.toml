@@ -27,7 +27,8 @@ pollster = "0.4"
 glam = "0.30"
 
 [dev-dependencies.viewport-lib]
-version = "0.20.0"
+path = "../viewport-lib/crates/viewport-lib"
+version = "0.21"
 default-features = false
 features = ["wgpu27", "bake", "raytrace"]
 
