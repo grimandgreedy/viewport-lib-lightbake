@@ -105,7 +105,7 @@ fn main() {
     add_cube(&mut scene, Vec3::new(0.0, 0.0, 1.5), 0.8);
     scene.add_light(RtLight::Directional {
         direction: Vec3::new(0.3, 0.2, 1.0).normalize().to_array(),
-        colour: [3.0, 3.0, 2.8],
+        colour: [3.0, 3.0, 2.8].into(),
     });
 
     let surfaces = TexelSurfaces {
