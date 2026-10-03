@@ -41,12 +41,13 @@ pub mod stitch;
 mod unwrap;
 
 pub use encode::Encoding;
-pub use par::{set_threads, threads};
 pub use pack::{SceneAtlasItem, SceneAtlasLayout, ScenePlacement, pack_scene_atlas};
+pub use par::{set_threads, threads};
 pub use scene::{
     BakeControl, BakeGeometry, BakeProgress, BakeStage, BakedObject, GiBake, PreparedObject,
-    PreparedSceneBake, SceneBake, SceneBakeObject, SceneBakeOptions, SceneBakePasses, TexelGbuffer,
-    bake_scene, bake_scene_prepared, bake_scene_prepared_with_progress, bake_scene_with_progress,
-    rebake_scene_prepared, rebake_scene_prepared_with_progress,
+    PreparedSceneBake, SceneBake, SceneBakeJob, SceneBakeJobPasses, SceneBakeObject,
+    SceneBakeOptions, SceneBakePasses, TexelGbuffer, bake_scene, bake_scene_prepared,
+    bake_scene_prepared_with_progress, bake_scene_with_progress, rebake_scene_prepared,
+    rebake_scene_prepared_with_progress,
 };
 pub use unwrap::{UnwrapError, UnwrapInput, UnwrapOptions, UnwrapResult, unwrap, unwrap_many};

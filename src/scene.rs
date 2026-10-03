@@ -80,6 +80,48 @@ pub trait SceneBakePasses {
     fn solve_gi(&mut self, gbuffer: &TexelGbuffer) -> GiBake;
 }
 
+/// The two GPU passes a [`SceneBakeJob`] runs per object, started and then
+/// polled so the job never waits on the GPU. One pass is in flight at a time:
+/// the job starts a pass and polls it until it hands its result over, then
+/// starts the next. Implement this rather than [`SceneBakePasses`] to bake
+/// while an application keeps drawing.
+pub trait SceneBakeJobPasses {
+    /// Start rasterising one object's texel G-buffer at `width` x `height`.
+    fn start_texel_gbuffer(&mut self, geom: &BakeGeometry<'_>, width: u32, height: u32);
+    /// The G-buffer once it is ready, `None` until then. Called at least once
+    /// per [`SceneBakeJob::step`] while the pass is in flight, so an
+    /// implementation can submit more GPU work here.
+    fn poll_texel_gbuffer(&mut self) -> Option<TexelGbuffer>;
+    /// Start solving GI for one object's texels against the whole scene.
+    fn start_solve_gi(&mut self, gbuffer: &TexelGbuffer);
+    /// The solve once it is ready, `None` until then. Polled like
+    /// [`poll_texel_gbuffer`](Self::poll_texel_gbuffer).
+    fn poll_solve_gi(&mut self) -> Option<GiBake>;
+}
+
+/// [`SceneBakePasses`] as [`SceneBakeJobPasses`]: each pass runs to completion
+/// when it is started.
+struct BlockingPasses<'p> {
+    passes: &'p mut dyn SceneBakePasses,
+    gbuffer: Option<TexelGbuffer>,
+    gi: Option<GiBake>,
+}
+
+impl SceneBakeJobPasses for BlockingPasses<'_> {
+    fn start_texel_gbuffer(&mut self, geom: &BakeGeometry<'_>, width: u32, height: u32) {
+        self.gbuffer = Some(self.passes.texel_gbuffer(geom, width, height));
+    }
+    fn poll_texel_gbuffer(&mut self) -> Option<TexelGbuffer> {
+        self.gbuffer.take()
+    }
+    fn start_solve_gi(&mut self, gbuffer: &TexelGbuffer) {
+        self.gi = Some(self.passes.solve_gi(gbuffer));
+    }
+    fn poll_solve_gi(&mut self) -> Option<GiBake> {
+        self.gi.take()
+    }
+}
+
 /// Knobs for [`bake_scene`].
 pub struct SceneBakeOptions {
     /// Requested per-object unwrap atlas resolution (see [`UnwrapOptions::resolution`]).
@@ -225,7 +267,6 @@ fn bake_one_object(
     passes: &mut dyn SceneBakePasses,
     opts: &SceneBakeOptions,
 ) -> (u32, u32, Vec<f32>) {
-    let inv_pi = 1.0 / std::f32::consts::PI;
     let (w, h) = (obj.width, obj.height);
     let gbuf = passes.texel_gbuffer(
         &BakeGeometry {
@@ -239,15 +280,25 @@ fn bake_one_object(
         h,
     );
     let gi = passes.solve_gi(&gbuf);
+    clean_object(obj, &gbuf, &gi, opts.denoise)
+}
 
-    // CPU cleanup: denoise (optional), stitch chart seams, dilate the gutter,
-    // encode.
+/// The CPU half of [`bake_one_object`]: denoise (optional), stitch chart
+/// seams, dilate the gutter, encode, and reduce to `E / pi`.
+fn clean_object(
+    obj: &PreparedObject<'_>,
+    gbuf: &TexelGbuffer,
+    gi: &GiBake,
+    denoise_on: bool,
+) -> (u32, u32, Vec<f32>) {
+    let inv_pi = 1.0 / std::f32::consts::PI;
+    let (w, h) = (obj.width, obj.height);
     let raw: Vec<[f32; 4]> = gi
         .irradiance
         .chunks_exact(4)
         .map(|c| [c[0], c[1], c[2], c[3]])
         .collect();
-    let denoised = if opts.denoise {
+    let denoised = if denoise_on {
         denoise(
             &raw,
             &gbuf.world_pos,
@@ -496,11 +547,16 @@ pub fn bake_scene_prepared(
 
 /// [`bake_scene_prepared`] with progress reporting and cancellation.
 ///
-/// `progress` is called once per object as its bake finishes ([`BakeStage::Baked`])
-/// and once at the end ([`BakeStage::Packed`]); returning [`BakeControl::Cancel`]
-/// from it stops the bake and returns `None` (no partial atlas is packed). Drive a
-/// progress bar from `object` / `total`, and wire a cancel button to the return
-/// value.
+/// `progress` is called once per object as its bake finishes ([`BakeStage::Baked`],
+/// in object order) and once at the end ([`BakeStage::Packed`]); returning
+/// [`BakeControl::Cancel`] from it stops the bake and returns `None` (no partial
+/// atlas is packed). Drive a progress bar from `object` / `total`, and wire a
+/// cancel button to the return value. Each object's cleanup runs on a thread of
+/// its own while the next object's GPU passes run, so a cancel can come after
+/// later objects have started.
+///
+/// This blocks until the bake is done. [`SceneBakeJob`] runs the same bake a
+/// step at a time.
 pub fn bake_scene_prepared_with_progress(
     objects: &[PreparedObject<'_>],
     passes: &mut dyn SceneBakePasses,
@@ -508,51 +564,283 @@ pub fn bake_scene_prepared_with_progress(
     progress: &mut dyn FnMut(BakeProgress) -> BakeControl,
 ) -> Option<PreparedSceneBake> {
     let total = objects.len();
+    let mut job = SceneBakeJob::new(objects, opts);
+    let mut blocking = BlockingPasses {
+        passes,
+        gbuffer: None,
+        gi: None,
+    };
+    // Report objects in order as their cleanup lands; a later object can
+    // finish first when cleanups run on several threads.
+    let mut reported = 0;
+    loop {
+        let (_, done) = job.advance(&mut blocking, true);
+        while reported < total && job.baked[reported] {
+            if progress(BakeProgress {
+                object: reported,
+                total,
+                stage: BakeStage::Baked,
+            }) == BakeControl::Cancel
+            {
+                return None;
+            }
+            reported += 1;
+        }
+        if let Some(bake) = done {
+            // The bake is done; the return value of the final report is
+            // ignored (there is nothing left to cancel).
+            progress(BakeProgress {
+                object: total,
+                total,
+                stage: BakeStage::Packed,
+            });
+            return Some(bake);
+        }
+    }
+}
 
-    // Per object: bake and reduce to a radiance atlas. (width, height, E/pi).
-    let mut baked: Vec<(u32, u32, Vec<f32>)> = Vec::with_capacity(objects.len());
-    for (i, obj) in objects.iter().enumerate() {
-        baked.push(bake_one_object(obj, passes, opts));
+/// One object a [`SceneBakeJob`] owns a copy of.
+struct JobObject {
+    positions: Vec<[f32; 3]>,
+    normals: Vec<[f32; 3]>,
+    uv1: Vec<[f32; 2]>,
+    indices: Vec<u32>,
+    width: u32,
+    height: u32,
+    model: [[f32; 4]; 4],
+}
 
-        if progress(BakeProgress {
-            object: i,
-            total,
-            stage: BakeStage::Baked,
-        }) == BakeControl::Cancel
-        {
-            return None;
+impl JobObject {
+    fn prepared(&self) -> PreparedObject<'_> {
+        PreparedObject {
+            positions: &self.positions,
+            normals: &self.normals,
+            uv1: &self.uv1,
+            indices: &self.indices,
+            width: self.width,
+            height: self.height,
+            model: self.model,
+        }
+    }
+}
+
+/// An object's cleaned radiance atlas: width, height, `E / pi`.
+type Cleaned = (u32, u32, Vec<f32>);
+
+enum JobGpu {
+    Idle,
+    Gbuffer(usize),
+    Solve(usize, TexelGbuffer),
+}
+
+/// A [`bake_scene_prepared`] an application advances a step at a time, so it
+/// can keep drawing while it bakes.
+///
+/// Each [`step`](Self::step) moves the GPU passes on as far as they go
+/// without waiting and collects finished cleanups. An object's CPU cleanup
+/// (denoise, stitch, dilate, encode) runs on a thread of its own while the GPU
+/// starts the next object, or on the stepping thread where there are no threads
+/// ([`crate::threads`] is 1). The result is the one [`bake_scene_prepared`]
+/// gives for the same objects and passes. The job owns copies of the objects;
+/// dropping it abandons the bake.
+pub struct SceneBakeJob {
+    objects: Vec<std::sync::Arc<JobObject>>,
+    denoise: bool,
+    page_size: u32,
+    padding: u32,
+    /// The next object whose GPU passes have not started.
+    next: usize,
+    gpu: JobGpu,
+    traced: usize,
+    cleaned: Vec<Option<Cleaned>>,
+    /// Which objects are baked; `cleaned` is emptied by the pack.
+    baked: Vec<bool>,
+    cleaned_count: usize,
+    tx: std::sync::mpsc::Sender<(usize, Cleaned)>,
+    rx: std::sync::mpsc::Receiver<(usize, Cleaned)>,
+    finished: bool,
+}
+
+impl SceneBakeJob {
+    /// A bake of `objects` with `opts`; nothing runs until the first step.
+    pub fn new(objects: &[PreparedObject<'_>], opts: &SceneBakeOptions) -> Self {
+        let (tx, rx) = std::sync::mpsc::channel();
+        SceneBakeJob {
+            objects: objects
+                .iter()
+                .map(|o| {
+                    std::sync::Arc::new(JobObject {
+                        positions: o.positions.to_vec(),
+                        normals: o.normals.to_vec(),
+                        uv1: o.uv1.to_vec(),
+                        indices: o.indices.to_vec(),
+                        width: o.width,
+                        height: o.height,
+                        model: o.model,
+                    })
+                })
+                .collect(),
+            denoise: opts.denoise,
+            page_size: opts.page_size,
+            padding: opts.padding,
+            next: 0,
+            gpu: JobGpu::Idle,
+            traced: 0,
+            cleaned: (0..objects.len()).map(|_| None).collect(),
+            baked: vec![false; objects.len()],
+            cleaned_count: 0,
+            tx,
+            rx,
+            finished: false,
         }
     }
 
-    // Pack every object's atlas into shared pages and blit each in.
-    let items: Vec<SceneAtlasItem> = baked
-        .iter()
-        .map(|&(w, h, _)| SceneAtlasItem {
-            width: w,
-            height: h,
-        })
-        .collect();
-    let layout = pack_scene_atlas(&items, opts.page_size, opts.padding);
-    let page = layout.page_size;
-    let mut atlas = vec![0.0f32; (page * page) as usize * 4 * layout.layers as usize];
-    for (b, pl) in baked.iter().zip(layout.placements.iter()) {
-        blit_object(&mut atlas, page, pl, b.0, b.1, &b.2);
+    /// Objects in the bake.
+    pub fn total(&self) -> usize {
+        self.objects.len()
     }
 
-    // The bake is done; the return value of the final report is ignored (there is
-    // nothing left to cancel).
-    progress(BakeProgress {
-        object: total,
-        total,
-        stage: BakeStage::Packed,
-    });
+    /// Objects whose GPU passes have finished.
+    pub fn objects_traced(&self) -> usize {
+        self.traced
+    }
 
-    Some(PreparedSceneBake {
-        page_size: page,
-        layers: layout.layers,
-        radiance: atlas,
-        placements: layout.placements,
-    })
+    /// Objects whose cleanup has finished too.
+    pub fn objects_baked(&self) -> usize {
+        self.cleaned_count
+    }
+
+    /// Advance as far as possible without waiting. Returns the packed atlas
+    /// the first time it is called after every object is baked; `None` before
+    /// that, and after it has been handed over.
+    pub fn step(&mut self, passes: &mut dyn SceneBakeJobPasses) -> Option<PreparedSceneBake> {
+        loop {
+            let (moved, done) = self.advance(passes, false);
+            if done.is_some() || !moved {
+                return done;
+            }
+        }
+    }
+
+    /// One pass over the state: poll or start the GPU pass, then collect
+    /// finished cleanups. With `block`, wait for a cleanup when that is all
+    /// that is left. Returns whether anything moved, and the atlas once done.
+    fn advance(
+        &mut self,
+        passes: &mut dyn SceneBakeJobPasses,
+        block: bool,
+    ) -> (bool, Option<PreparedSceneBake>) {
+        if self.finished {
+            return (false, None);
+        }
+        let mut moved = false;
+        match std::mem::replace(&mut self.gpu, JobGpu::Idle) {
+            JobGpu::Idle => {
+                if self.next < self.objects.len() {
+                    let obj = &self.objects[self.next];
+                    passes.start_texel_gbuffer(
+                        &BakeGeometry {
+                            positions: &obj.positions,
+                            normals: &obj.normals,
+                            uv1: &obj.uv1,
+                            indices: &obj.indices,
+                            model: obj.model,
+                        },
+                        obj.width,
+                        obj.height,
+                    );
+                    self.gpu = JobGpu::Gbuffer(self.next);
+                    self.next += 1;
+                    moved = true;
+                }
+            }
+            JobGpu::Gbuffer(i) => match passes.poll_texel_gbuffer() {
+                Some(gbuf) => {
+                    passes.start_solve_gi(&gbuf);
+                    self.gpu = JobGpu::Solve(i, gbuf);
+                    moved = true;
+                }
+                None => self.gpu = JobGpu::Gbuffer(i),
+            },
+            JobGpu::Solve(i, gbuf) => match passes.poll_solve_gi() {
+                Some(gi) => {
+                    self.traced += 1;
+                    self.clean(i, gbuf, gi);
+                    moved = true;
+                }
+                None => self.gpu = JobGpu::Solve(i, gbuf),
+            },
+        }
+
+        let gpu_done = matches!(self.gpu, JobGpu::Idle) && self.next == self.objects.len();
+        if !moved && block && gpu_done && self.cleaned_count < self.objects.len() {
+            if let Ok((i, c)) = self.rx.recv() {
+                self.store(i, c);
+                moved = true;
+            }
+        }
+        while let Ok((i, c)) = self.rx.try_recv() {
+            self.store(i, c);
+            moved = true;
+        }
+        if self.cleaned_count == self.objects.len() && gpu_done {
+            self.finished = true;
+            return (true, Some(self.pack()));
+        }
+        (moved, None)
+    }
+
+    fn clean(&self, i: usize, gbuf: TexelGbuffer, gi: GiBake) {
+        let obj = std::sync::Arc::clone(&self.objects[i]);
+        let denoise_on = self.denoise;
+        let tx = self.tx.clone();
+        let work = move || {
+            let cleaned = clean_object(&obj.prepared(), &gbuf, &gi, denoise_on);
+            // The job may have been dropped meanwhile; the result goes with it.
+            let _ = tx.send((i, cleaned));
+        };
+        if crate::threads() > 1 {
+            std::thread::spawn(work);
+        } else {
+            work();
+        }
+    }
+
+    fn store(&mut self, i: usize, cleaned: Cleaned) {
+        if !self.baked[i] {
+            self.baked[i] = true;
+            self.cleaned_count += 1;
+        }
+        self.cleaned[i] = Some(cleaned);
+    }
+
+    /// Pack every object's atlas into shared pages and blit each in.
+    fn pack(&mut self) -> PreparedSceneBake {
+        let baked: Vec<Cleaned> = self
+            .cleaned
+            .iter_mut()
+            .map(|c| c.take().expect("every object is cleaned before packing"))
+            .collect();
+        let items: Vec<SceneAtlasItem> = baked
+            .iter()
+            .map(|&(w, h, _)| SceneAtlasItem {
+                width: w,
+                height: h,
+            })
+            .collect();
+        let layout = pack_scene_atlas(&items, self.page_size, self.padding);
+        let page = layout.page_size;
+        let mut atlas = vec![0.0f32; (page * page) as usize * 4 * layout.layers as usize];
+        for (b, pl) in baked.iter().zip(layout.placements.iter()) {
+            blit_object(&mut atlas, page, pl, b.0, b.1, &b.2);
+        }
+        PreparedSceneBake {
+            page_size: page,
+            layers: layout.layers,
+            radiance: atlas,
+            placements: layout.placements,
+        }
+    }
 }
 
 /// Bake a whole scene into one shared lightmap atlas, unwrapping each object first.
@@ -947,5 +1235,159 @@ mod tests {
             &mut |_| BakeControl::Cancel,
         );
         assert!(out.is_none(), "a cancelled re-bake returns None");
+    }
+
+    /// [`MockPasses`] behind the polled interface, each pass taking a few polls
+    /// to land, the way a GPU readback does.
+    struct SlowPasses {
+        inner: MockPasses,
+        gbuffer: Option<(u32, TexelGbuffer)>,
+        gi: Option<(u32, GiBake)>,
+        polls: u32,
+    }
+    impl SceneBakeJobPasses for SlowPasses {
+        fn start_texel_gbuffer(&mut self, geom: &BakeGeometry<'_>, width: u32, height: u32) {
+            self.gbuffer = Some((2, self.inner.texel_gbuffer(geom, width, height)));
+        }
+        fn poll_texel_gbuffer(&mut self) -> Option<TexelGbuffer> {
+            self.polls += 1;
+            match self.gbuffer.take() {
+                Some((0, g)) => Some(g),
+                Some((n, g)) => {
+                    self.gbuffer = Some((n - 1, g));
+                    None
+                }
+                None => None,
+            }
+        }
+        fn start_solve_gi(&mut self, gbuffer: &TexelGbuffer) {
+            self.gi = Some((3, self.inner.solve_gi(gbuffer)));
+        }
+        fn poll_solve_gi(&mut self) -> Option<GiBake> {
+            self.polls += 1;
+            match self.gi.take() {
+                Some((0, g)) => Some(g),
+                Some((n, g)) => {
+                    self.gi = Some((n - 1, g));
+                    None
+                }
+                None => None,
+            }
+        }
+    }
+
+    #[test]
+    fn a_stepped_job_gives_the_blocking_bake() {
+        let (p, n, uv, i) = prepared_quad();
+        let obj = |w| PreparedObject {
+            positions: &p,
+            normals: &n,
+            uv1: &uv,
+            indices: &i,
+            width: w,
+            height: 32,
+            model: glam_identity(),
+        };
+        let objects = vec![obj(32), obj(48), obj(24)];
+        let opts = SceneBakeOptions::default();
+        let blocking = bake_scene_prepared(&objects, &mut MockPasses { next: 1.0 }, &opts);
+
+        let mut job = SceneBakeJob::new(&objects, &opts);
+        assert_eq!(job.total(), 3);
+        let mut passes = SlowPasses {
+            inner: MockPasses { next: 1.0 },
+            gbuffer: None,
+            gi: None,
+            polls: 0,
+        };
+        let mut steps = 0;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let stepped = loop {
+            steps += 1;
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the job never finished"
+            );
+            if let Some(bake) = job.step(&mut passes) {
+                break bake;
+            }
+            // The cleanups run on their own threads; let them.
+            std::thread::yield_now();
+        };
+        assert!(
+            job.step(&mut passes).is_none(),
+            "the atlas is handed over once"
+        );
+        assert_eq!(job.objects_traced(), 3);
+        assert_eq!(job.objects_baked(), 3);
+        assert!(steps > 3, "a slow pass takes several steps");
+        assert_eq!(stepped.placements, blocking.placements);
+        assert_eq!(stepped.radiance, blocking.radiance);
+    }
+
+    #[test]
+    fn prepared_progress_reports_objects_in_order() {
+        let (p, n, uv, i) = prepared_quad();
+        let obj = || PreparedObject {
+            positions: &p,
+            normals: &n,
+            uv1: &uv,
+            indices: &i,
+            width: 32,
+            height: 32,
+            model: glam_identity(),
+        };
+        let objects = vec![obj(), obj(), obj(), obj()];
+        let mut seen = Vec::new();
+        bake_scene_prepared_with_progress(
+            &objects,
+            &mut MockPasses { next: 1.0 },
+            &SceneBakeOptions::default(),
+            &mut |pr| {
+                seen.push((pr.object, pr.stage));
+                BakeControl::Continue
+            },
+        )
+        .expect("not cancelled");
+        assert_eq!(
+            seen,
+            vec![
+                (0, BakeStage::Baked),
+                (1, BakeStage::Baked),
+                (2, BakeStage::Baked),
+                (3, BakeStage::Baked),
+                (4, BakeStage::Packed),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_dropped_job_stops_quietly() {
+        let (p, n, uv, i) = prepared_quad();
+        let obj = || PreparedObject {
+            positions: &p,
+            normals: &n,
+            uv1: &uv,
+            indices: &i,
+            width: 64,
+            height: 64,
+            model: glam_identity(),
+        };
+        let objects = vec![obj(), obj()];
+        let mut job = SceneBakeJob::new(&objects, &SceneBakeOptions::default());
+        let mut passes = SlowPasses {
+            inner: MockPasses { next: 1.0 },
+            gbuffer: None,
+            gi: None,
+            polls: 0,
+        };
+        // Far enough that the first object's cleanup has been handed to a
+        // thread, not far enough to finish.
+        while job.objects_traced() == 0 {
+            assert!(job.step(&mut passes).is_none());
+        }
+        drop(job);
+        // The cleanup thread finishes into a closed channel; give it the time.
+        std::thread::sleep(std::time::Duration::from_millis(50));
     }
 }

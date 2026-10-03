@@ -8,6 +8,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `scene`: `SceneBakeJob`, a prepared scene bake advanced a step at a time so an
+  application keeps drawing while it bakes. Its GPU passes come through the new
+  `SceneBakeJobPasses` trait, which starts each pass and then polls it;
+  `step(&mut passes)` moves the bake on as far as it goes without waiting and
+  returns the packed atlas once. Each object's CPU cleanup runs on a thread of
+  its own while the next object's GPU passes run. The result is the one
+  `bake_scene_prepared` gives, which is now built on the job; its `Baked`
+  reports still arrive in object order.
 - `scene`: incremental re-bake (`rebake_scene_prepared`,
   `rebake_scene_prepared_with_progress`). Given a prior `PreparedSceneBake` and
   the same objects, re-solve only the objects named in `changed` and blit their
