@@ -4,7 +4,9 @@
 //! A path-traced bake is noisy at practical sample counts, and its charts leave
 //! empty texels around their borders that show up as dark seams once the atlas
 //! is bilinearly sampled. [`denoise`] smooths the noise while keeping geometric
-//! edges, guided by the same per-texel world position and normal the bake used;
+//! edges, guided by the same per-texel world position and normal the bake used,
+//! and keeps lighting edges (shadows, contact shading) by also stopping at
+//! changes in brightness;
 //! [`dilate`] grows each chart outward into the empty gutter so sampling at a
 //! chart edge never reads a black texel. [`clean`] runs both.
 //!
@@ -16,8 +18,9 @@
 //! sides of a seam that are adjacent on the surface but far apart in the atlas
 //! (a least-squares seam solve) is a separate, heavier step not done here.
 
-/// Guided-denoise controls. [`DenoiseParams::default`] is a reasonable starting
-/// point for a lightmap baked at a few hundred samples.
+/// Guided-denoise controls. [`DenoiseParams::default`] suits bakes of about 16
+/// samples and up: against a 1024-sample reference it lands about as close at
+/// 16 samples as at 64.
 #[derive(Clone, Copy, Debug)]
 pub struct DenoiseParams {
     /// Number of a-trous passes. Each pass doubles the tap spacing, so more
@@ -30,6 +33,15 @@ pub struct DenoiseParams {
     /// world-size (estimated from the guide). Higher blurs across larger
     /// world-space gaps.
     pub depth_sigma: f32,
+    /// Colour edge-stopping width: how different a neighbour's brightness may
+    /// be, relative to the two texels' mean, before it stops contributing.
+    /// Halved on every pass, so the wide later passes only average texels that
+    /// already agree, which keeps shadow edges and contact shading that the
+    /// position and normal guides cannot see. Brightness is compared through a
+    /// 3x3 average, so a lone noisy texel is still smoothed rather than kept as
+    /// a speck. 0 turns the term off, which blurs lighting edges at the wider
+    /// passes.
+    pub colour_sigma: f32,
 }
 
 impl Default for DenoiseParams {
@@ -38,6 +50,7 @@ impl Default for DenoiseParams {
             iterations: 5,
             normal_sigma: 32.0,
             depth_sigma: 4.0,
+            colour_sigma: 0.25,
         }
     }
 }
@@ -80,7 +93,41 @@ pub fn denoise(
     let row = width as usize;
     for pass in 0..params.iterations {
         let step = 1i32 << pass;
+        let colour_sigma = params.colour_sigma / (1u32 << pass) as f32;
+        let colour_denom = 2.0 * colour_sigma * colour_sigma;
         let src_ref = &src;
+        // Colour weights compare a 3x3 average of luminance, not the texels
+        // themselves: a lone noisy texel then looks like its neighbours and is
+        // smoothed away, while a real edge, many texels long, still stops the
+        // filter. The texels averaged are the unsmoothed ones.
+        let mut guide = vec![0.0f32; n];
+        if colour_denom > 0.0 {
+            crate::par::for_blocks(&mut guide, row * 32, |first, out| {
+                for (k, g) in out.iter_mut().enumerate() {
+                    let ci = first + k;
+                    if src_ref[ci][3] <= 0.5 {
+                        continue;
+                    }
+                    let (x, y) = ((ci % row) as i32, (ci / row) as i32);
+                    let (mut sum, mut count) = (0.0f32, 0.0f32);
+                    for dy in -1..=1 {
+                        for dx in -1..=1 {
+                            let (sx, sy) = (x + dx, y + dy);
+                            if sx < 0 || sy < 0 || sx >= w || sy >= h {
+                                continue;
+                            }
+                            let si = (sy * w + sx) as usize;
+                            if src_ref[si][3] > 0.5 {
+                                sum += luminance(src_ref[si]);
+                                count += 1.0;
+                            }
+                        }
+                    }
+                    *g = sum / count;
+                }
+            });
+        }
+        let guide = &guide;
         // Rows are independent within a pass; filter blocks of rows in parallel.
         crate::par::for_blocks(&mut dst, row * 16, |first, out| {
             for (k, d) in out.iter_mut().enumerate() {
@@ -92,6 +139,7 @@ pub fn denoise(
                 }
                 let cn = normals[ci];
                 let cp = positions[ci];
+                let cl = guide[ci];
                 let mut acc = [0.0f32; 3];
                 let mut wsum = 0.0f32;
                 for (ky, dk) in K.iter().enumerate() {
@@ -113,7 +161,12 @@ pub fn denoise(
                         let nw = ndot.powf(params.normal_sigma);
                         let dp = sub3(positions[si], cp);
                         let pw = (-dot3(dp, dp) / depth_denom).exp();
-                        let weight = dk * dj * nw * pw;
+                        let mut weight = dk * dj * nw * pw;
+                        if colour_denom > 0.0 {
+                            let sl = guide[si];
+                            let rel = (sl - cl) / (0.5 * (sl + cl) + 1e-4);
+                            weight *= (-rel * rel / colour_denom).exp();
+                        }
                         acc[0] += s[0] * weight;
                         acc[1] += s[1] * weight;
                         acc[2] += s[2] * weight;
@@ -236,6 +289,10 @@ fn estimate_texel_world_size(world_pos: &[[f32; 4]], width: u32, height: u32) ->
     }
     dists.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     dists[dists.len() / 2].max(1e-6)
+}
+
+fn luminance(c: [f32; 4]) -> f32 {
+    0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
 }
 
 fn xyz(v: [f32; 4]) -> [f32; 3] {

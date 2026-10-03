@@ -10,6 +10,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 static MAX_THREADS: AtomicUsize = AtomicUsize::new(0);
 
+thread_local! {
+    /// A tighter cap for work started from this thread, set by [`with_budget`].
+    static BUDGET: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Cap the threads the CPU stages use. `0` (the default) uses every core the
 /// machine reports; `1` runs everything on the calling thread. Results do not
 /// depend on this setting: work is split the same way however many threads
@@ -25,10 +30,24 @@ pub fn threads() -> usize {
         return 1;
     }
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
-    match MAX_THREADS.load(Ordering::Relaxed) {
+    let global = match MAX_THREADS.load(Ordering::Relaxed) {
         0 => cores,
         n => n.min(cores),
+    };
+    match BUDGET.with(|b| b.get()) {
+        0 => global,
+        n => n.min(global),
     }
+}
+
+/// Run `f` with the stages it calls limited to `n` threads, on this thread
+/// only. Used where several stages already run side by side, so their own
+/// splitting does not multiply the thread count.
+pub(crate) fn with_budget<R>(n: usize, f: impl FnOnce() -> R) -> R {
+    let prev = BUDGET.with(|b| b.replace(n.max(1)));
+    let out = f();
+    BUDGET.with(|b| b.set(prev));
+    out
 }
 
 /// Run `f(first_index, block)` over `out` in blocks of `block` elements, spread

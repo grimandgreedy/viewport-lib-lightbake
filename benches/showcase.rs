@@ -21,7 +21,8 @@
 //! each pass count in `--passes` (default 0,5; 0 is no denoise), stitched, and
 //! compared with the stitched reference over covered texels. Errors are reported as RMSE relative to the reference,
 //! and in 8-bit display code values after a Reinhard tonemap and gamma 2.2 (so
-//! about 1 is the smallest visible step).
+//! about 1 is the smallest visible step). `--dump DIR` also writes every piece's
+//! atlas for the reference and each setting as a PPM, for a look by eye.
 //!
 //! Run (needs a GPU):
 //!   cargo bench --features gpu-bench --bench showcase
@@ -64,6 +65,8 @@ struct Args {
     reference: u32,
     counts: Vec<u32>,
     passes: Vec<u32>,
+    colour_sigmas: Vec<f32>,
+    dump: Option<std::path::PathBuf>,
 }
 
 fn args() -> Args {
@@ -74,6 +77,8 @@ fn args() -> Args {
         reference: 1024,
         counts: vec![8, 16, 32, 64, 128],
         passes: vec![0, 5],
+        colour_sigmas: vec![DenoiseParams::default().colour_sigma],
+        dump: None,
     };
     let mut it = std::env::args().skip(1);
     while let Some(k) = it.next() {
@@ -98,6 +103,13 @@ fn args() -> Args {
                     .next()
                     .map(|v| v.split(',').filter_map(|n| n.parse().ok()).collect())
                     .expect("--passes 0,3,5")
+            }
+            "--dump" => a.dump = Some(it.next().expect("--dump DIR").into()),
+            "--colour-sigmas" => {
+                a.colour_sigmas = it
+                    .next()
+                    .map(|v| v.split(',').filter_map(|n| n.parse().ok()).collect())
+                    .expect("--colour-sigmas 0,0.5,1")
             }
             // `cargo bench` passes `--bench`; ignore it and anything else.
             _ => {}
@@ -634,13 +646,19 @@ fn trace_for_quality(
 
 /// Denoise each page with `passes` a-trous passes (none for 0), then stitch the
 /// pages stacked, as the bake does. Returns the stacked atlas.
-fn clean_for_quality(q: &QualityPiece, raw: &[Vec<[f32; 4]>], passes: u32) -> Vec<[f32; 4]> {
+fn clean_for_quality(
+    q: &QualityPiece,
+    raw: &[Vec<[f32; 4]>],
+    passes: u32,
+    colour_sigma: f32,
+) -> Vec<[f32; 4]> {
     let p = q.piece;
     let (aw, ah) = (p.atlas_w, p.atlas_h);
     let pages = p.atlas_count.max(1);
     let page_texels = (aw * ah) as usize;
     let params = DenoiseParams {
         iterations: passes,
+        colour_sigma,
         ..DenoiseParams::default()
     };
     let mut stacked = Vec::with_capacity(page_texels * pages as usize);
@@ -764,9 +782,15 @@ fn quality(
         .iter()
         .map(|q| {
             let (raw, _) = trace_for_quality(device, queue, &mut tracer, q, args.reference, 7919);
-            clean_for_quality(q, &raw, 0)
+            clean_for_quality(q, &raw, 0, 0.0)
         })
         .collect();
+    if let Some(dir) = &args.dump {
+        std::fs::create_dir_all(dir).expect("create --dump directory");
+        for (q, r) in baked.iter().zip(&reference) {
+            write_atlas(dir, q, r, &format!("ref{}", args.reference));
+        }
+    }
     println!(
         "\nquality: reference {} samples ({:.1} s), all {} baked pieces, covered texels only",
         args.reference,
@@ -774,8 +798,8 @@ fn quality(
         baked.len()
     );
     println!(
-        "  {:>7} {:>9} {:>7} | {:>9} {:>9} {:>9}",
-        "samples", "trace ms", "passes", "rmse", "code", "p99"
+        "  {:>7} {:>9} {:>7} {:>7} | {:>9} {:>9} {:>9}",
+        "samples", "trace ms", "passes", "sigma", "rmse", "code", "p99"
     );
     for &n in &args.counts {
         let mut trace = Duration::ZERO;
@@ -788,24 +812,37 @@ fn quality(
             })
             .collect();
         for &passes in &args.passes {
-            let mut e = ErrSum::default();
-            let mut codes = Vec::new();
-            for ((q, raw), r) in baked.iter().zip(&raws).zip(&reference) {
-                e.add(&clean_for_quality(q, raw, passes), r, &mut codes);
+            // Colour sigma does nothing without a pass, so the raw row runs once.
+            let sigmas: &[f32] = if passes == 0 {
+                &[0.0]
+            } else {
+                &args.colour_sigmas
+            };
+            for &sigma in sigmas {
+                let mut e = ErrSum::default();
+                let mut codes = Vec::new();
+                for ((q, raw), r) in baked.iter().zip(&raws).zip(&reference) {
+                    let out = clean_for_quality(q, raw, passes, sigma);
+                    e.add(&out, r, &mut codes);
+                    if let Some(dir) = &args.dump {
+                        write_atlas(dir, q, &out, &format!("{n}spp_p{passes}_s{sigma}"));
+                    }
+                }
+                println!(
+                    "  {:>7} {:>9.0} {:>7} {:>7} | {:>8.2}% {:>9.2} {:>9.1}",
+                    n,
+                    ms(trace),
+                    passes,
+                    sigma,
+                    100.0 * e.rel_rmse(),
+                    e.mean_code(),
+                    percentile(&mut codes, 0.99),
+                );
             }
-            println!(
-                "  {:>7} {:>9.0} {:>7} | {:>8.2}% {:>9.2} {:>9.1}",
-                n,
-                ms(trace),
-                passes,
-                100.0 * e.rel_rmse(),
-                e.mean_code(),
-                percentile(&mut codes, 0.99),
-            );
         }
     }
     println!(
-        "  passes: a-trous denoise passes (0 = raw); rmse: relative to the reference \
+        "  passes: a-trous denoise passes (0 = raw); sigma: colour edge-stopping (0 = off); rmse: relative to the reference \
          radiance; code: mean |difference| in 8-bit display values; p99: 99th percentile of that"
     );
 }
@@ -1135,4 +1172,25 @@ fn device_queue() -> Option<(gpu::Device, gpu::Queue)> {
     }))
     .ok()?;
     pollster::block_on(adapter.request_device(&gpu::DeviceDescriptor::default())).ok()
+}
+
+/// Write a piece's stacked atlas as a binary PPM, displayed the way the
+/// renderer shows it (E / pi, Reinhard, gamma 2.2); empty texels are dark grey.
+fn write_atlas(dir: &std::path::Path, q: &QualityPiece, atlas: &[[f32; 4]], tag: &str) {
+    let p = q.piece;
+    let (w, h) = (p.atlas_w, p.atlas_h * p.atlas_count.max(1));
+    let inv_pi = 1.0 / std::f32::consts::PI;
+    let mut bytes = format!("P6\n{w} {h}\n255\n").into_bytes();
+    for px in atlas {
+        if px[3] <= 0.5 {
+            bytes.extend_from_slice(&[40, 40, 40]);
+            continue;
+        }
+        for c in &px[..3] {
+            let v = (c * inv_pi).max(0.0);
+            bytes.push((255.0 * (v / (1.0 + v)).powf(1.0 / 2.2)).round().min(255.0) as u8);
+        }
+    }
+    let name = format!("{}_{tag}.ppm", p.name.replace(' ', "_"));
+    std::fs::write(dir.join(name), bytes).expect("write atlas");
 }

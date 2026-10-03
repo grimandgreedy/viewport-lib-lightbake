@@ -637,10 +637,13 @@ enum JobGpu {
 /// can keep drawing while it bakes.
 ///
 /// Each [`step`](Self::step) moves the GPU passes on as far as they go
-/// without waiting and collects finished cleanups. An object's CPU cleanup
-/// (denoise, stitch, dilate, encode) runs on a thread of its own while the GPU
-/// starts the next object, or on the stepping thread where there are no threads
-/// ([`crate::threads`] is 1). The result is the one [`bake_scene_prepared`]
+/// without waiting and collects finished cleanups. Each object's CPU cleanup
+/// (denoise, stitch, dilate, encode) goes to a fixed set of worker threads (as
+/// many as [`crate::threads`]) while the GPU starts the next object, or runs on
+/// the stepping thread where there are no threads ([`crate::threads`] is 1).
+/// When a couple of cleanups per worker are already waiting, the job stops
+/// starting GPU passes until they drain, so a fast GPU cannot fill memory with
+/// queued results. The result is the one [`bake_scene_prepared`]
 /// gives for the same objects and passes. The job owns copies of the objects;
 /// dropping it abandons the bake.
 pub struct SceneBakeJob {
@@ -658,7 +661,55 @@ pub struct SceneBakeJob {
     cleaned_count: usize,
     tx: std::sync::mpsc::Sender<(usize, Cleaned)>,
     rx: std::sync::mpsc::Receiver<(usize, Cleaned)>,
+    /// Cleanup workers, started with the first cleanup.
+    pool: Option<CleanupPool>,
     finished: bool,
+}
+
+/// One object's cleanup, queued for a worker.
+type CleanupWork = (usize, std::sync::Arc<JobObject>, TexelGbuffer, GiBake, bool);
+
+/// A fixed set of cleanup workers fed from one queue. Dropping it closes the
+/// queue; each worker finishes the object it holds and exits.
+struct CleanupPool {
+    work: std::sync::mpsc::Sender<CleanupWork>,
+    workers: usize,
+}
+
+impl CleanupPool {
+    fn new(workers: usize, done: std::sync::mpsc::Sender<(usize, Cleaned)>) -> Self {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+        let (work, queue) = std::sync::mpsc::channel::<CleanupWork>();
+        let queue = Arc::new(Mutex::new(queue));
+        let busy = Arc::new(AtomicUsize::new(0));
+        for _ in 0..workers {
+            let (queue, busy, done) = (Arc::clone(&queue), Arc::clone(&busy), done.clone());
+            std::thread::spawn(move || {
+                loop {
+                    let next = queue.lock().unwrap().recv();
+                    let Ok((i, obj, gbuf, gi, denoise_on)) = next else {
+                        break;
+                    };
+                    // Share the cores among the cleanups running now: many
+                    // small objects each run on one thread, a lone large one
+                    // gets them all.
+                    let running = busy.fetch_add(1, Ordering::Relaxed) + 1;
+                    let budget = (crate::threads() / running).max(1);
+                    let cleaned = crate::par::with_budget(budget, || {
+                        clean_object(&obj.prepared(), &gbuf, &gi, denoise_on)
+                    });
+                    busy.fetch_sub(1, Ordering::Relaxed);
+                    // The job may have been dropped meanwhile; the result goes
+                    // with it.
+                    if done.send((i, cleaned)).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        CleanupPool { work, workers }
+    }
 }
 
 impl SceneBakeJob {
@@ -691,8 +742,22 @@ impl SceneBakeJob {
             cleaned_count: 0,
             tx,
             rx,
+            pool: None,
             finished: false,
         }
+    }
+
+    /// Cleanups handed out and not yet collected.
+    fn in_flight(&self) -> usize {
+        self.traced - self.cleaned_count
+    }
+
+    /// The most cleanups allowed in flight before the job stops starting GPU
+    /// passes: a couple per worker, so workers never wait for work but a fast
+    /// GPU cannot queue up the whole scene's G-buffers and solves in memory.
+    fn max_in_flight(&self) -> usize {
+        let workers = self.pool.as_ref().map_or(crate::threads(), |p| p.workers);
+        2 * workers.max(1)
     }
 
     /// Objects in the bake.
@@ -736,7 +801,7 @@ impl SceneBakeJob {
         let mut moved = false;
         match std::mem::replace(&mut self.gpu, JobGpu::Idle) {
             JobGpu::Idle => {
-                if self.next < self.objects.len() {
+                if self.next < self.objects.len() && self.in_flight() < self.max_in_flight() {
                     let obj = &self.objects[self.next];
                     passes.start_texel_gbuffer(
                         &BakeGeometry {
@@ -773,7 +838,9 @@ impl SceneBakeJob {
         }
 
         let gpu_done = matches!(self.gpu, JobGpu::Idle) && self.next == self.objects.len();
-        if !moved && block && gpu_done && self.cleaned_count < self.objects.len() {
+        // Blocking: nothing moved, so the GPU side is waiting on cleanups (all
+        // passes done, or the in-flight cap reached). Wait for one.
+        if !moved && block && self.in_flight() > 0 {
             if let Ok((i, c)) = self.rx.recv() {
                 self.store(i, c);
                 moved = true;
@@ -790,20 +857,20 @@ impl SceneBakeJob {
         (moved, None)
     }
 
-    fn clean(&self, i: usize, gbuf: TexelGbuffer, gi: GiBake) {
+    fn clean(&mut self, i: usize, gbuf: TexelGbuffer, gi: GiBake) {
         let obj = std::sync::Arc::clone(&self.objects[i]);
-        let denoise_on = self.denoise;
-        let tx = self.tx.clone();
-        let work = move || {
-            let cleaned = clean_object(&obj.prepared(), &gbuf, &gi, denoise_on);
-            // The job may have been dropped meanwhile; the result goes with it.
-            let _ = tx.send((i, cleaned));
-        };
-        if crate::threads() > 1 {
-            std::thread::spawn(work);
-        } else {
-            work();
+        let threads = crate::threads();
+        if threads <= 1 {
+            let cleaned = clean_object(&obj.prepared(), &gbuf, &gi, self.denoise);
+            let _ = self.tx.send((i, cleaned));
+            return;
         }
+        let pool = self
+            .pool
+            .get_or_insert_with(|| CleanupPool::new(threads, self.tx.clone()));
+        pool.work
+            .send((i, obj, gbuf, gi, self.denoise))
+            .expect("cleanup workers outlive the job's queue");
     }
 
     fn store(&mut self, i: usize, cleaned: Cleaned) {

@@ -37,7 +37,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The `cpu` bench's `--objects N` mode bakes a level-sized scene of small props
   (and optional large planes) through the blocking bake and the stepped job.
 - The `showcase` bench's `--quality` mode measures a bake's error against a
-  high-sample reference for a range of sample counts and denoise pass counts.
+  high-sample reference for a range of sample counts, denoise pass counts and
+  colour sigmas, and `--dump DIR` writes the atlases for a look by eye.
 
 ### Changed
 - `stitch` is about 4x faster. The solve stops once each channel's residual has
@@ -55,6 +56,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `bake_scene` unwraps its objects in parallel. `BakeStage::Unwrapped`
   reports still arrive on the calling thread, one per object, but can now come
   out of object order.
+
+- `SceneBakeJob` cleans objects on a fixed set of worker threads instead of a
+  thread per object, shares the cores among the cleanups running at once, and
+  stops starting GPU passes while a couple of cleanups per worker are queued.
+  At 3000 small objects this cuts the threads in flight from about 150 to 28,
+  system time by about 6x and peak memory by about 0.8 GB. Results are
+  unchanged.
+
+- `denoise` also stops at changes in brightness (new
+  `DenoiseParams::colour_sigma`, default `0.25`), compared through a 3x3
+  average so lone noisy texels are still smoothed. Without it the wider passes
+  smeared shadow edges and contact shading: against a 1024-sample reference the
+  default denoise at 64 samples was 6.7% off (worse than not denoising), and is
+  now 2.3% off; at 16 samples it is 2.5% off, so bakes can use about a quarter
+  of the samples. This changes every denoised lightmap. Set `colour_sigma` to
+  `0.0` for the old filter. Denoise takes about 50% longer.
 
 ### Fixed
 - `stitch` results no longer vary slightly from run to run: seam edges were

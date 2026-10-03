@@ -92,7 +92,7 @@ pub fn props(n: usize, big: usize, seed: u64) -> Vec<Object> {
         let (name, m) = &library[i % library.len()];
         let k = 0.3 + rng.next() * rng.next() * 6.0;
         out.push(Object {
-            name: *name,
+            name,
             mesh: Mesh {
                 positions: m
                     .positions
