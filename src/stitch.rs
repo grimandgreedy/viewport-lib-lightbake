@@ -74,6 +74,21 @@ struct SeamRow {
     entries: Vec<(usize, f32)>,
 }
 
+/// What one [`stitch_with_stats`] call solved, for profiling and tuning.
+/// Everything is zero when there was nothing to solve (no seams, or a size
+/// mismatch).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct StitchStats {
+    /// Unknowns in the solve: the covered texels.
+    pub variables: usize,
+    /// Seam constraint rows (bilinear sample pairs along the seams).
+    pub seam_rows: usize,
+    /// Conjugate-gradient iterations run, per colour channel.
+    pub iterations: [u32; 3],
+    /// Final residual norm relative to the starting one, per colour channel.
+    pub residual: [f32; 3],
+}
+
 /// Stitch cross-chart seams in a baked radiance atlas.
 ///
 /// `radiance` is row-major `width * height` `[r, g, b, coverage]`; only covered
@@ -87,9 +102,21 @@ pub fn stitch(
     geom: &StitchGeometry,
     params: &StitchParams,
 ) -> Vec<[f32; 4]> {
+    stitch_with_stats(radiance, width, height, geom, params).0
+}
+
+/// [`stitch`], also returning the size of the solve and how far it converged.
+pub fn stitch_with_stats(
+    radiance: &[[f32; 4]],
+    width: u32,
+    height: u32,
+    geom: &StitchGeometry,
+    params: &StitchParams,
+) -> (Vec<[f32; 4]>, StitchStats) {
+    let mut stats = StitchStats::default();
     let n = (width as usize) * (height as usize);
     if radiance.len() != n {
-        return radiance.to_vec();
+        return (radiance.to_vec(), stats);
     }
     let w = width as i32;
     let h = height as i32;
@@ -172,7 +199,7 @@ pub fn stitch(
         }
     }
     if rows.is_empty() {
-        return radiance.to_vec();
+        return (radiance.to_vec(), stats);
     }
 
     // 3. Variables are the covered texels. Map texel index -> variable index.
@@ -220,6 +247,9 @@ pub fn stitch(
         }
     }
 
+    stats.variables = nv;
+    stats.seam_rows = rows.len();
+
     let lambda = params.data_weight.max(1e-4);
     let mu = params.smoothness.max(0.0);
 
@@ -248,7 +278,7 @@ pub fn stitch(
         let o: Vec<f32> = texel_of.iter().map(|&i| radiance[i][ch]).collect();
         let lo = laplacian(&neighbours, &o);
         let b: Vec<f32> = (0..nv).map(|i| mu * lo[i] + lambda * o[i]).collect();
-        let x = conjugate_gradient(
+        let (x, iters, residual) = conjugate_gradient(
             &rows,
             &neighbours,
             &diag,
@@ -259,11 +289,13 @@ pub fn stitch(
             params.iterations as usize,
             nv,
         );
+        stats.iterations[ch] = iters;
+        stats.residual[ch] = residual;
         for (v, &i) in texel_of.iter().enumerate() {
             out[i][ch] = x[v];
         }
     }
-    out
+    (out, stats)
 }
 
 /// Graph Laplacian: `(L v)_i = sum_{j ~ i} (v_i - v_j)` over covered neighbours.
@@ -281,7 +313,8 @@ fn laplacian(neighbours: &[Vec<usize>], v: &[f32]) -> Vec<f32> {
 
 /// Solve `(R^T R + mu L + lambda I) x = b` with Jacobi-preconditioned conjugate
 /// gradient, applying the operator matrix-free. `diag` is the operator diagonal
-/// (the preconditioner); `x0` seeds the iterate.
+/// (the preconditioner); `x0` seeds the iterate. Returns the solution, the
+/// iterations run, and the final residual norm relative to the starting one.
 #[allow(clippy::too_many_arguments)]
 fn conjugate_gradient(
     rows: &[Vec<(usize, f32)>],
@@ -293,7 +326,7 @@ fn conjugate_gradient(
     x0: &[f32],
     iters: usize,
     nv: usize,
-) -> Vec<f32> {
+) -> (Vec<f32>, u32, f32) {
     // M v = R^T (R v) + mu L v + lambda v
     let apply = |v: &[f32]| -> Vec<f32> {
         let mut rv = vec![0.0f32; rows.len()];
@@ -336,21 +369,26 @@ fn conjugate_gradient(
     let mut z = precond(&r);
     let mut p = z.clone();
     let mut rz = dot(&r, &z);
-    if dot(&r, &r) <= 1e-20 {
-        return x;
+    let rr0 = dot(&r, &r);
+    if rr0 <= 1e-20 {
+        return (x, 0, 0.0);
     }
+    let mut rr = rr0;
+    let mut done = 0u32;
     for _ in 0..iters {
         let ap = apply(&p);
         let denom = dot(&p, &ap);
         if denom.abs() <= 1e-20 {
             break;
         }
+        done += 1;
         let alpha = rz / denom;
         for i in 0..nv {
             x[i] += alpha * p[i];
             r[i] -= alpha * ap[i];
         }
-        if dot(&r, &r) <= 1e-14 {
+        rr = dot(&r, &r);
+        if rr <= 1e-14 {
             break;
         }
         z = precond(&r);
@@ -361,7 +399,7 @@ fn conjugate_gradient(
         }
         rz = rz_new;
     }
-    x
+    (x, done, (rr / rr0).sqrt())
 }
 
 fn dot(a: &[f32], b: &[f32]) -> f32 {

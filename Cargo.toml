@@ -34,3 +34,23 @@ features = ["wgpu27", "bake", "raytrace"]
 [[example]]
 name = "lightmap_bake"
 path = "examples/lightmap_bake.rs"
+
+# Benches print their own tables (no test harness). `cpu` needs no GPU; the
+# `showcase` bench replays the viewport-lib showcase's bake on a real device and
+# is gated behind `gpu-bench` so `cargo bench` alone never needs one.
+[[bench]]
+name = "cpu"
+harness = false
+
+[[bench]]
+name = "showcase"
+harness = false
+required-features = ["gpu-bench"]
+
+[features]
+# Builds the GPU showcase bench. Enables nothing in the library.
+gpu-bench = []
+
+# Keep symbols in bench builds so a profiler can attribute time.
+[profile.bench]
+debug = 1

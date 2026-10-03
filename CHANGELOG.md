@@ -15,6 +15,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   so placements, page size, and layer count are unchanged and every unchanged
   object keeps its pixels; `set_scene_lightmap` arguments stay valid. Progress
   and cancellation match the full bake.
+- `stitch`: `stitch_with_stats` returns a `StitchStats` alongside the stitched
+  atlas: the number of unknowns and seam rows in the solve, and the iterations
+  run and final relative residual per colour channel.
+- Benches: `cargo bench --bench cpu` times every CPU stage on meshes like the
+  viewport-lib showcase's, with no GPU. `cargo bench --features gpu-bench
+  --bench showcase` replays the showcase's bake on a real device and splits its
+  wall time into GPU passes and each CPU stage.
 
 ## [0.1.0] - 2026-08-10
 

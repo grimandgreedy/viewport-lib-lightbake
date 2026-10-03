@@ -1,8 +1,12 @@
 //! Seam stitching reduces the cross-chart discontinuity, works across a periodic
-//! wrap (coincident positions, distinct vertices), and leaves a single-chart
-//! atlas untouched.
+//! wrap (coincident positions, distinct vertices), leaves a single-chart atlas
+//! untouched, and on a realistic unwrap lands close to the converged solve.
 
-use viewport_lib_lightbake::stitch::{StitchGeometry, StitchParams, stitch};
+#[path = "support/fixture.rs"]
+mod fixture;
+
+use viewport_lib_lightbake::BakeGeometry;
+use viewport_lib_lightbake::stitch::{StitchGeometry, StitchParams, stitch, stitch_with_stats};
 
 struct Geom {
     positions: Vec<[f32; 3]>,
@@ -37,11 +41,25 @@ fn two_charts(va: f32, vb: f32) -> (Vec<[f32; 4]>, u32, u32, Geom) {
 
     // Vertices 0,1 = side A (top,bottom); 2,3 = side B (top,bottom). Sides share
     // world position (A-top == B-top, A-bot == B-bot) so they weld into one edge.
-    let positions = vec![[0.0, 1.0, 0.0], [0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 0.0]];
+    let positions = vec![
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0],
+    ];
     let uv1 = vec![a_top, a_bot, b_top, b_bot];
     let indices = vec![0u32, 1, 1, 2, 3, 3];
 
-    (atlas, w, h, Geom { positions, uv1, indices })
+    (
+        atlas,
+        w,
+        h,
+        Geom {
+            positions,
+            uv1,
+            indices,
+        },
+    )
 }
 
 fn seam_gap(atlas: &[[f32; 4]], w: u32) -> f32 {
@@ -62,15 +80,25 @@ fn stitch_reduces_seam_gap() {
         &atlas,
         w,
         h,
-        &StitchGeometry { positions: &g.positions, uv1: &g.uv1, indices: &g.indices },
+        &StitchGeometry {
+            positions: &g.positions,
+            uv1: &g.uv1,
+            indices: &g.indices,
+        },
         &StitchParams::default(),
     );
     let after = seam_gap(&out, w);
     println!("seam gap before={before:.4} after={after:.4}");
     assert!(before > 0.5, "test setup should have a large seam gap");
-    assert!(after < before * 0.5, "stitch should at least halve the seam gap, got {after}");
+    assert!(
+        after < before * 0.5,
+        "stitch should at least halve the seam gap, got {after}"
+    );
     for (i, px) in out.iter().enumerate() {
-        assert_eq!(px[3], atlas[i][3], "coverage must be preserved at texel {i}");
+        assert_eq!(
+            px[3], atlas[i][3],
+            "coverage must be preserved at texel {i}"
+        );
     }
 }
 
@@ -103,12 +131,19 @@ fn stitch_matches_across_a_periodic_wrap() {
         &atlas,
         w,
         h,
-        &StitchGeometry { positions: &g.positions, uv1: &g.uv1, indices: &g.indices },
+        &StitchGeometry {
+            positions: &g.positions,
+            uv1: &g.uv1,
+            indices: &g.indices,
+        },
         &StitchParams::default(),
     );
     let after = seam_gap(&out, w);
     println!("wrap seam gap before={before:.4} after={after:.4}");
-    assert!(after < before * 0.5, "wrap seam should be stitched, got {after}");
+    assert!(
+        after < before * 0.5,
+        "wrap seam should be stitched, got {after}"
+    );
 }
 
 #[test]
@@ -126,8 +161,69 @@ fn single_chart_is_unchanged() {
         &atlas,
         w,
         h,
-        &StitchGeometry { positions: &positions, uv1: &uv1, indices: &indices },
+        &StitchGeometry {
+            positions: &positions,
+            uv1: &uv1,
+            indices: &indices,
+        },
         &StitchParams::default(),
     );
     assert_eq!(out, atlas);
+}
+
+#[test]
+fn default_stitch_matches_a_converged_solve() {
+    // An xatlas-unwrapped torus with a per-chart gain, so every seam has a step.
+    // The default parameters must land within 1% of what the same solve reaches
+    // when run to convergence; this is the bound a faster stopping rule or solver
+    // has to keep.
+    let mesh = fixture::torus(1.9, 0.7, 48, 16);
+    let un = fixture::unwrap_mesh(&mesh, 128);
+    let gbuf = fixture::rasterise(
+        &BakeGeometry {
+            positions: &un.positions,
+            normals: &un.normals,
+            uv1: &un.uv1,
+            indices: &un.indices,
+            model: fixture::IDENTITY,
+        },
+        un.width,
+        un.height,
+    );
+    let raw = fixture::to_rgba4(&fixture::synthetic_gi(&gbuf, 7).irradiance);
+    let geom = StitchGeometry {
+        positions: &un.positions,
+        uv1: &un.uv1,
+        indices: &un.indices,
+    };
+
+    let converged_params = StitchParams {
+        iterations: 5000,
+        ..StitchParams::default()
+    };
+    let (reference, ref_stats) =
+        stitch_with_stats(&raw, un.width, un.height, &geom, &converged_params);
+    let (out, stats) =
+        stitch_with_stats(&raw, un.width, un.height, &geom, &StitchParams::default());
+
+    assert!(
+        ref_stats.seam_rows > 0,
+        "the torus unwrap should have seams"
+    );
+    for r in ref_stats.residual {
+        assert!(r < 1e-4, "reference solve did not converge: {ref_stats:?}");
+    }
+    let correction = fixture::max_diff(&raw, &reference);
+    let error = fixture::max_diff(&out, &reference);
+    println!(
+        "default {stats:?}\nreference {ref_stats:?}\ncorrection {correction:.4} error {error:.6}"
+    );
+    assert!(
+        correction > 0.01,
+        "the fixture should need a real correction, got {correction}"
+    );
+    assert!(
+        error <= 0.01 * correction,
+        "default stitch is {error} from the converged solve, more than 1% of the {correction} correction"
+    );
 }
