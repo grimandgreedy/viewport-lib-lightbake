@@ -14,6 +14,19 @@
 //!   cargo bench --bench cpu
 //!   cargo bench --bench cpu -- --res 1024 --repeat 1 --threads 1
 //!
+//! With `--objects N` it instead bakes a level-sized scene: N props from the
+//! fixture's prop library at `--density` texels per unit (default 32) on
+//! `--page` pages (default 2048), plus `--big K` 100 x 100 planes. It unwraps
+//! them (`unwrap_many`), bakes them through `bake_scene_prepared_with_progress`
+//! with the stand-in passes, then again through `SceneBakeJob::step` with passes
+//! that take `--latency` polls (default 3), as against a GPU, and reports sizes,
+//! times and the most object cleanups in flight at once. Peak memory and CPU
+//! time need the OS: run the printed executable under `/usr/bin/time -l`
+//! (macOS) or `/usr/bin/time -v` (Linux).
+//!
+//!   cargo bench --bench cpu -- --objects 3000 --density 32
+//!   cargo bench --bench cpu -- --objects 3000 --density 32 --big 2 --page 2048
+//!
 //! For a profile, build it with `cargo bench --bench cpu --no-run` and record the
 //! printed executable with `samply record <exe> --res 512 --repeat 1`; the bench
 //! profile keeps debug info for symbols.
@@ -27,12 +40,21 @@ use viewport_lib_lightbake::encode::encode_non_directional;
 use viewport_lib_lightbake::stitch::{
     StitchGeometry, StitchParams, StitchStats, stitch_with_stats,
 };
-use viewport_lib_lightbake::{BakeGeometry, PreparedObject, SceneBakeOptions, bake_scene_prepared};
+use viewport_lib_lightbake::{
+    BakeControl, BakeGeometry, BakeStage, PreparedObject, SceneBakeJob, SceneBakeOptions,
+    UnwrapInput, UnwrapOptions, bake_scene_prepared, bake_scene_prepared_with_progress,
+    unwrap_many,
+};
 
 struct Args {
     res: u32,
     repeat: usize,
     threads: usize,
+    objects: usize,
+    density: f32,
+    page: u32,
+    big: usize,
+    latency: u32,
 }
 
 fn args() -> Args {
@@ -40,6 +62,11 @@ fn args() -> Args {
         res: 512,
         repeat: 3,
         threads: 0,
+        objects: 0,
+        density: 32.0,
+        page: 2048,
+        big: 0,
+        latency: 3,
     };
     let mut it = std::env::args().skip(1);
     while let Some(k) = it.next() {
@@ -47,6 +74,11 @@ fn args() -> Args {
             "--res" => a.res = it.next().and_then(|v| v.parse().ok()).expect("--res N"),
             "--repeat" => a.repeat = it.next().and_then(|v| v.parse().ok()).expect("--repeat N"),
             "--threads" => a.threads = it.next().and_then(|v| v.parse().ok()).expect("--threads N"),
+            "--objects" => a.objects = it.next().and_then(|v| v.parse().ok()).expect("--objects N"),
+            "--density" => a.density = it.next().and_then(|v| v.parse().ok()).expect("--density D"),
+            "--page" => a.page = it.next().and_then(|v| v.parse().ok()).expect("--page P"),
+            "--big" => a.big = it.next().and_then(|v| v.parse().ok()).expect("--big K"),
+            "--latency" => a.latency = it.next().and_then(|v| v.parse().ok()).expect("--latency N"),
             // `cargo bench` passes `--bench`; ignore it and anything else.
             _ => {}
         }
@@ -86,6 +118,10 @@ struct Row {
 fn main() {
     let args = args();
     viewport_lib_lightbake::set_threads(args.threads);
+    if args.objects > 0 {
+        scene(&args);
+        return;
+    }
     println!(
         "lightbake cpu bench: unwrap resolution {}, {} thread(s), fastest of {} run(s)\n",
         args.res,
@@ -262,4 +298,146 @@ fn main() {
         ms(wall.saturating_sub(passes)),
         ms(cleanup),
     );
+}
+
+/// The `--objects` mode: a level-sized scene through the blocking bake and the
+/// stepped job.
+fn scene(args: &Args) {
+    let objects = fixture::props(args.objects, args.big, 1);
+    let opts = SceneBakeOptions {
+        unwrap_resolution: 0,
+        texels_per_unit: args.density,
+        page_size: args.page,
+        ..Default::default()
+    };
+    println!(
+        "lightbake cpu bench, scene: {} props + {} big planes, {} texels/unit, {} pages, {} thread(s)\n",
+        args.objects,
+        args.big,
+        args.density,
+        args.page,
+        viewport_lib_lightbake::threads()
+    );
+
+    // Unwrap, as bake_scene does, and look at what came out.
+    let jobs: Vec<_> = objects
+        .iter()
+        .map(|o| {
+            (
+                UnwrapInput {
+                    positions: &o.mesh.positions,
+                    normals: Some(&o.mesh.normals),
+                    indices: &o.mesh.indices,
+                },
+                UnwrapOptions {
+                    resolution: opts.unwrap_resolution,
+                    texels_per_unit: opts.texels_per_unit,
+                    padding: opts.padding,
+                    ..Default::default()
+                },
+            )
+        })
+        .collect();
+    let t = Instant::now();
+    let uns: Vec<_> = unwrap_many(&jobs)
+        .into_iter()
+        .map(|r| r.expect("unwrap"))
+        .collect();
+    let t_unwrap = t.elapsed();
+    let texels: u64 = uns
+        .iter()
+        .map(|u| u64::from(u.width) * u64::from(u.height))
+        .sum();
+    let largest = uns.iter().map(|u| u.width.max(u.height)).max().unwrap_or(0);
+    let multi = uns.iter().filter(|u| u.atlas_count > 1).count();
+    let over = uns
+        .iter()
+        .filter(|u| u.width > args.page || u.height > args.page)
+        .count();
+    println!(
+        "unwrap: {:.2} s for {} objects; object atlases {:.1} Mtexel, largest {} texels",
+        t_unwrap.as_secs_f64(),
+        uns.len(),
+        texels as f64 / 1e6,
+        largest
+    );
+    if multi > 0 || over > 0 {
+        println!(
+            "  warning: {multi} object(s) spill onto several unwrap pages and {over} are larger than a \
+             page; the scene bake does not support either yet, so their lightmaps are wrong"
+        );
+    }
+
+    let prepared: Vec<PreparedObject> = objects
+        .iter()
+        .zip(&uns)
+        .map(|(o, u)| PreparedObject {
+            positions: &u.positions,
+            normals: &u.normals,
+            uv1: &u.uv1,
+            indices: &u.indices,
+            width: u.width,
+            height: u.height,
+            model: o.model,
+        })
+        .collect();
+
+    // Blocking: the orchestrator over the stand-in passes.
+    let mut passes = fixture::CpuPasses::new(1);
+    let t = Instant::now();
+    let mut first_baked = None;
+    let blocking = bake_scene_prepared_with_progress(&prepared, &mut passes, &opts, &mut |p| {
+        if p.stage == BakeStage::Baked && first_baked.is_none() {
+            first_baked = Some(t.elapsed());
+        }
+        BakeControl::Continue
+    })
+    .expect("not cancelled");
+    let wall = t.elapsed();
+    let bytes = blocking.radiance.len() * 4;
+    // Keep a checksum, not the atlas, so the stepped run's peak memory is its own.
+    let blocking_sum = checksum(&blocking.radiance);
+    let layers = (blocking.layers, blocking.page_size);
+    drop(blocking);
+    println!(
+        "blocking bake: {:.2} s wall ({:.2} s in stand-in passes); {} page(s) of {}, result {:.0} MB",
+        wall.as_secs_f64(),
+        passes.pass_time.as_secs_f64(),
+        layers.0,
+        layers.1,
+        bytes as f64 / 1e6
+    );
+
+    // Stepped: the job, with passes that hand results over after a few polls.
+    let mut passes = fixture::PolledPasses::new(1, args.latency);
+    let t = Instant::now();
+    let mut job = SceneBakeJob::new(&prepared, &opts);
+    let (mut steps, mut in_flight) = (0u64, 0usize);
+    let stepped = loop {
+        steps += 1;
+        if let Some(done) = job.step(&mut passes) {
+            break done;
+        }
+        in_flight = in_flight.max(job.objects_traced() - job.objects_baked());
+    };
+    let wall = t.elapsed();
+    println!(
+        "stepped job: {:.2} s wall ({:.2} s in stand-in passes), {} steps, at most {} cleanups in flight; \
+         same atlas as blocking: {}",
+        wall.as_secs_f64(),
+        passes.inner.pass_time.as_secs_f64(),
+        steps,
+        in_flight,
+        checksum(&stepped.radiance) == blocking_sum
+    );
+    println!(
+        "\npeak memory and CPU time: run the executable under /usr/bin/time -l (macOS) or -v (Linux)"
+    );
+}
+
+/// FNV-1a over the bit patterns, to compare two atlases without keeping both.
+fn checksum(v: &[f32]) -> u64 {
+    v.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, x| {
+        (h ^ u64::from(x.to_bits())).wrapping_mul(0x0100_0000_01b3)
+    })
 }

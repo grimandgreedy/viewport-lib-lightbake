@@ -34,6 +34,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   default, uses every core; `1` keeps everything on the calling thread).
 - `unwrap_many`: unwrap several meshes at once, one per thread, results in
   input order. The batch takes about as long as its slowest mesh.
+- The `cpu` bench's `--objects N` mode bakes a level-sized scene of small props
+  (and optional large planes) through the blocking bake and the stepped job.
 - The `showcase` bench's `--quality` mode measures a bake's error against a
   high-sample reference for a range of sample counts and denoise pass counts.
 

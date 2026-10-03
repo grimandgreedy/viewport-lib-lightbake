@@ -12,15 +12,18 @@
 //!   seam disagree, and per-texel noise like an undersampled path trace.
 //! - [`CpuPasses`] wraps both as a [`SceneBakePasses`] and times them, so the
 //!   scene orchestrator's own CPU cost is its wall time minus the pass time.
+//! - [`PolledPasses`] wraps them as a [`SceneBakeJobPasses`] whose results
+//!   only arrive after a few polls, like a GPU pass in flight.
 //!
-//! [`scene_objects`] mirrors the meshes the viewport-lib showcase bakes.
+//! [`scene_objects`] mirrors the meshes the viewport-lib showcase bakes;
+//! [`props`] builds a level-sized scene of many small objects.
 
 #![allow(dead_code)]
 
 use std::time::{Duration, Instant};
 use viewport_lib_lightbake::{
-    BakeGeometry, GiBake, SceneBakePasses, TexelGbuffer, UnwrapInput, UnwrapOptions, UnwrapResult,
-    unwrap,
+    BakeGeometry, GiBake, SceneBakeJobPasses, SceneBakePasses, TexelGbuffer, UnwrapInput,
+    UnwrapOptions, UnwrapResult, unwrap,
 };
 
 /// An indexed triangle mesh with per-vertex normals.
@@ -69,6 +72,47 @@ pub fn scene_objects() -> Vec<Object> {
             model: mul(translation([0.0, -4.2, 1.35]), rotation_x(1.1)),
         },
     ]
+}
+
+/// A level-sized scene: `n` props drawn from four small meshes (a box, an
+/// icosphere, a torus and a plane) at seeded random scales from 0.3 to about 6
+/// units, mostly small, spread over a 100 x 100 area; then `big` 100 x 100
+/// planes, the kind of object (terrain, a building floor) that outgrows an atlas
+/// page at game texel densities.
+pub fn props(n: usize, big: usize, seed: u64) -> Vec<Object> {
+    let library = [
+        ("box", cuboid(1.0, 1.0, 1.0)),
+        ("icosphere", icosphere(0.5, 2)),
+        ("torus", torus(0.5, 0.2, 24, 12)),
+        ("plane", grid_plane(1.0, 1.0, 4)),
+    ];
+    let mut rng = Rng::new(seed);
+    let mut out = Vec::with_capacity(n + big);
+    for i in 0..n {
+        let (name, m) = &library[i % library.len()];
+        let k = 0.3 + rng.next() * rng.next() * 6.0;
+        out.push(Object {
+            name: *name,
+            mesh: Mesh {
+                positions: m
+                    .positions
+                    .iter()
+                    .map(|p| [p[0] * k, p[1] * k, p[2] * k])
+                    .collect(),
+                normals: m.normals.clone(),
+                indices: m.indices.clone(),
+            },
+            model: translation([rng.next() * 100.0, rng.next() * 100.0, 0.0]),
+        });
+    }
+    for i in 0..big {
+        out.push(Object {
+            name: "big plane",
+            mesh: grid_plane(100.0, 100.0, 16),
+            model: translation([50.0, 50.0, -0.1 - i as f32]),
+        });
+    }
+    out
 }
 
 /// Unwrap a mesh the way the showcase does: a fixed resolution and a 6-texel
@@ -248,6 +292,59 @@ impl SceneBakePasses for CpuPasses {
         let g = synthetic_gi(gbuffer, self.seed);
         self.pass_time += t.elapsed();
         g
+    }
+}
+
+/// [`SceneBakeJobPasses`] over [`CpuPasses`]: each pass runs when it is started,
+/// but its result is only handed over on the `latency`-th poll, so a
+/// [`viewport_lib_lightbake::SceneBakeJob`] sees passes in flight the way it
+/// does against a GPU.
+pub struct PolledPasses {
+    pub inner: CpuPasses,
+    latency: u32,
+    polls: u32,
+    gbuffer: Option<TexelGbuffer>,
+    gi: Option<GiBake>,
+}
+
+impl PolledPasses {
+    pub fn new(seed: u64, latency: u32) -> Self {
+        PolledPasses {
+            inner: CpuPasses::new(seed),
+            latency: latency.max(1),
+            polls: 0,
+            gbuffer: None,
+            gi: None,
+        }
+    }
+
+    fn ready(&mut self) -> bool {
+        self.polls += 1;
+        self.polls >= self.latency
+    }
+}
+
+impl SceneBakeJobPasses for PolledPasses {
+    fn start_texel_gbuffer(&mut self, geom: &BakeGeometry<'_>, width: u32, height: u32) {
+        self.polls = 0;
+        self.gbuffer = Some(self.inner.texel_gbuffer(geom, width, height));
+    }
+
+    fn poll_texel_gbuffer(&mut self) -> Option<TexelGbuffer> {
+        if self.ready() {
+            self.gbuffer.take()
+        } else {
+            None
+        }
+    }
+
+    fn start_solve_gi(&mut self, gbuffer: &TexelGbuffer) {
+        self.polls = 0;
+        self.gi = Some(self.inner.solve_gi(gbuffer));
+    }
+
+    fn poll_solve_gi(&mut self) -> Option<GiBake> {
+        if self.ready() { self.gi.take() } else { None }
     }
 }
 
