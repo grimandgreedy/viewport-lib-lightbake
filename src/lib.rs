@@ -3,9 +3,9 @@
 //! A lightmap bake needs each surface to have a unique, non-overlapping UV set
 //! (UV1) so every point on the surface maps to its own atlas texel. Art UVs
 //! (UV0) tile and overlap, so they cannot store per-point lighting. [`unwrap`]
-//! produces UV1: it runs xatlas over a mesh, cutting it into charts, packing
-//! them into an atlas, and handing back a re-indexed mesh whose
-//! [`UnwrapResult::uv1`] is unique across the whole surface.
+//! produces UV1: it cuts a mesh into charts, flattens each one, packs them into
+//! an atlas, and hands back a re-indexed mesh whose [`UnwrapResult::uv1`] is
+//! unique across the whole surface.
 //!
 //! The result feeds a texel G-buffer pass (viewport-lib's `bake` feature),
 //! which rasterises the unwrapped mesh into atlas space to record the world
@@ -29,8 +29,8 @@
 //! pipeline is: [`unwrap`] -> texel G-buffer -> GI solve -> [`denoise::clean`]
 //! -> [`encode::encode`].
 //!
-//! This crate is CPU-only. Unwrap depends on xatlas; the GPU texel pass and GI
-//! solve live in viewport-lib.
+//! This crate is CPU-only and pure Rust; the GPU texel pass and GI solve live in
+//! viewport-lib.
 
 pub mod denoise;
 pub mod encode;
@@ -50,9 +50,4 @@ pub use scene::{
     bake_scene_prepared_with_progress, bake_scene_with_progress, rebake_scene_prepared,
     rebake_scene_prepared_with_progress,
 };
-#[doc(hidden)]
-pub use unwrap::unwrap_native;
-#[cfg(feature = "xatlas-oracle")]
-#[doc(hidden)]
-pub use unwrap::unwrap_xatlas;
 pub use unwrap::{UnwrapError, UnwrapInput, UnwrapOptions, UnwrapResult, unwrap, unwrap_many};

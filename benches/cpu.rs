@@ -28,7 +28,7 @@
 //!   cargo bench --bench cpu -- --objects 3000 --density 32 --big 2 --page 2048
 //!
 //! With `--unwrap` it unwraps every mesh of the unwrap test set under each of
-//! its option sets, natively and through xatlas, and prints the time and the comparison metrics from
+//! its option sets and prints the time and the comparison metrics from
 //! `tests/support/unwrap_check.rs`: charts, pages, atlas size, seam length,
 //! fill, stretch, density spread and the narrowest gutter.
 //!
@@ -51,8 +51,8 @@ use viewport_lib_lightbake::stitch::{
 };
 use viewport_lib_lightbake::{
     BakeControl, BakeGeometry, BakeStage, PreparedObject, SceneBakeJob, SceneBakeOptions,
-    UnwrapError, UnwrapInput, UnwrapOptions, UnwrapResult, bake_scene_prepared,
-    bake_scene_prepared_with_progress, unwrap_many,
+    UnwrapInput, UnwrapOptions, bake_scene_prepared, bake_scene_prepared_with_progress,
+    unwrap_many,
 };
 
 struct Args {
@@ -453,56 +453,44 @@ fn scene(args: &Args) {
 
 /// FNV-1a over the bit patterns, to compare two atlases without keeping both.
 /// Unwrap every mesh of the unwrap test set under each option set and print the
-/// time (fastest of `--repeat`) and the comparison metrics, for the native
-/// unwrap and, when built with `xatlas-oracle`, for xatlas.
+/// time (fastest of `--repeat`) and the comparison metrics.
 fn unwrap_table(args: &Args) {
-    type Unwrap = fn(&UnwrapInput, &UnwrapOptions) -> Result<UnwrapResult, UnwrapError>;
-    let paths: Vec<(&str, Unwrap)> = vec![
-        ("native", viewport_lib_lightbake::unwrap_native),
-        #[cfg(feature = "xatlas-oracle")]
-        ("xatlas", viewport_lib_lightbake::unwrap_xatlas),
-    ];
     println!(
         "unwrap test set, {} thread(s), fastest of {} run(s)\n",
         viewport_lib_lightbake::threads(),
         args.repeat
     );
     println!(
-        "{:<14} {:<17} {:<6} {:>8} {} viol",
+        "{:<14} {:<17} {:>8} {} viol",
         "mesh",
         "options",
-        "path",
         "ms",
         unwrap_check::ROW_HEADER
     );
-    let mut totals = vec![Duration::ZERO; paths.len()];
+    let mut total = Duration::ZERO;
     for case in unwrap_check::cases() {
         for (label, opts) in unwrap_check::option_sets(&case) {
-            for (k, (name, unwrap)) in paths.iter().enumerate() {
-                let (t, r) = best(args.repeat, || unwrap(&case.input(), &opts));
-                totals[k] += t;
-                match r {
-                    Ok(r) => {
-                        let report = unwrap_check::check(&case, &opts, &r);
-                        println!(
-                            "{:<14} {:<17} {:<6} {:>8.2} {} {}",
-                            case.name,
-                            label,
-                            name,
-                            ms(t),
-                            unwrap_check::row(&report.metrics),
-                            report.violations.len()
-                        );
-                    }
-                    Err(e) => println!("{:<14} {:<17} {:<6} failed: {e}", case.name, label, name),
+            let (t, r) = best(args.repeat, || {
+                viewport_lib_lightbake::unwrap(&case.input(), &opts)
+            });
+            total += t;
+            match r {
+                Ok(r) => {
+                    let report = unwrap_check::check(&case, &opts, &r);
+                    println!(
+                        "{:<14} {:<17} {:>8.2} {} {}",
+                        case.name,
+                        label,
+                        ms(t),
+                        unwrap_check::row(&report.metrics),
+                        report.violations.len()
+                    );
                 }
+                Err(e) => println!("{:<14} {:<17} failed: {e}", case.name, label),
             }
         }
     }
-    println!();
-    for ((name, _), t) in paths.iter().zip(totals) {
-        println!("{name}: total {:.1} ms", ms(t));
-    }
+    println!("\ntotal {:.1} ms", ms(total));
 }
 
 fn checksum(v: &[f32]) -> u64 {

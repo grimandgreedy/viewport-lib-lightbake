@@ -19,7 +19,7 @@ pub struct StitchGeometry<'a> {
     /// Object-space position per output vertex (the unwrap's `positions`). Seams
     /// are matched by position, not vertex id: two edges that coincide in space
     /// but differ in UV are the two sides of a seam. Matching on position catches
-    /// both xatlas chart cuts and a mesh's own periodic wrap (where the closed
+    /// both the unwrap's chart cuts and a mesh's own periodic wrap (where the closed
     /// surface meets at coincident but distinct vertices, e.g. a torus tube).
     pub positions: &'a [[f32; 3]],
     /// Lightmap UV per output vertex, normalised to `[0, 1]` (the unwrap's

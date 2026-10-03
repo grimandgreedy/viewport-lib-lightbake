@@ -7,21 +7,13 @@ mod fixture;
 #[path = "support/unwrap_check.rs"]
 mod unwrap_check;
 
-use viewport_lib_lightbake::{
-    UnwrapError, UnwrapInput, UnwrapOptions, UnwrapResult, unwrap_native,
-};
+use viewport_lib_lightbake::{UnwrapError, UnwrapInput, UnwrapOptions, UnwrapResult, unwrap};
 
 type Unwrap = fn(&UnwrapInput, &UnwrapOptions) -> Result<UnwrapResult, UnwrapError>;
 
 #[test]
-fn native_unwraps_every_case_validly() {
-    check_all(unwrap_native);
-}
-
-#[cfg(feature = "xatlas-oracle")]
-#[test]
-fn xatlas_unwraps_every_case_validly() {
-    check_all(viewport_lib_lightbake::unwrap_xatlas);
+fn every_case_unwraps_validly() {
+    check_all(unwrap);
 }
 
 #[test]
@@ -33,9 +25,9 @@ fn results_do_not_depend_on_the_thread_count() {
     {
         for (_, opts) in unwrap_check::option_sets(case) {
             viewport_lib_lightbake::set_threads(1);
-            let one = unwrap_native(&case.input(), &opts).unwrap();
+            let one = unwrap(&case.input(), &opts).unwrap();
             viewport_lib_lightbake::set_threads(0);
-            let many = unwrap_native(&case.input(), &opts).unwrap();
+            let many = unwrap(&case.input(), &opts).unwrap();
             assert_eq!(one.uv1, many.uv1, "{}", case.name);
             assert_eq!(one.indices, many.indices, "{}", case.name);
             assert_eq!(one.xref, many.xref, "{}", case.name);

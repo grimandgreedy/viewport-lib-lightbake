@@ -173,7 +173,7 @@ fn single_chart_is_unchanged() {
 
 #[test]
 fn default_stitch_matches_a_converged_solve() {
-    // An xatlas-unwrapped torus with a per-chart gain, so every seam has a step.
+    // An unwrapped torus with a per-chart gain, so every seam has a step.
     // The default parameters must land within 1% of what the same solve reaches
     // when run to convergence; this is the bound a faster stopping rule or solver
     // has to keep.

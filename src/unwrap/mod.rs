@@ -9,15 +9,14 @@ mod atlas;
 mod mesh;
 mod param;
 mod segment;
-#[cfg(feature = "xatlas-oracle")]
-mod xatlas;
 
 use std::collections::HashMap;
 
 /// Mesh geometry to unwrap. `positions` is one `[x, y, z]` per vertex; `indices`
 /// lists triangle corners into it. `normals`, if given, must be one per vertex
-/// and is passed to xatlas as a chart-seam hint and carried through to the
-/// output; when absent, output normals are computed from the geometry.
+/// and is used as a chart-seam hint (charts prefer to break where the normals
+/// split) and carried through to the output; when absent, output normals are
+/// computed from the geometry.
 #[derive(Clone, Copy, Debug)]
 pub struct UnwrapInput<'a> {
     /// Object-space vertex positions.
@@ -32,25 +31,31 @@ pub struct UnwrapInput<'a> {
 /// single roughly 1024x1024 atlas with a one-texel gutter around each chart.
 #[derive(Clone, Copy, Debug)]
 pub struct UnwrapOptions {
-    /// Fixed atlas resolution in texels. If 0, xatlas estimates a resolution
-    /// from `texels_per_unit` (or, if that is also 0, a ~1024x1024 atlas).
+    /// Largest atlas page in texels. With `texels_per_unit` set, charts that do
+    /// not fit one page spill onto more; with it 0, the density is chosen so
+    /// everything fits one page of this size. If 0, a page grows to fit at the
+    /// given density (or, if that is also 0, the target is 1024x1024).
     pub resolution: u32,
-    /// World units to texels. If 0, estimated to approximately match
-    /// `resolution`. A 1x1 world quad at `texels_per_unit == 32` covers about
-    /// 32x32 texels.
+    /// World units to texels. If 0, the highest density that fits one
+    /// `resolution` page. A 1x1 world quad at `texels_per_unit == 32` covers
+    /// about 32x32 texels.
     pub texels_per_unit: f32,
-    /// Texels of empty gutter left around each chart, so a texel a chart owns is
-    /// never adjacent to another chart's texels under bilinear sampling.
+    /// Texels of empty gutter left around each chart, so two charts' texels are
+    /// at least twice this apart and dilation has room to work.
     pub padding: u32,
     /// Charts wider or taller than this (in texels) are scaled down. 0 means no
     /// limit.
     pub max_chart_size: u32,
-    /// Leave a half-texel border so bilinear filtering at a chart edge stays
-    /// inside the chart.
+    /// Keep clear every texel bilinear filtering of a chart reads, not only the
+    /// texels the chart covers, so filtering at a chart edge never picks up a
+    /// neighbouring chart.
     pub bilinear: bool,
-    /// How far xatlas grows a chart before cutting a new one. Higher values give
-    /// fewer, larger charts (so fewer seams, but more distortion); lower values
-    /// give more, flatter charts. xatlas' default is `2.0`.
+    /// How far a chart grows before a new one is cut. Charts grow by taking the
+    /// cheapest neighbouring faces, where cost rises with how far a face turns
+    /// from the chart's normal and with normal seams crossed, and falls for
+    /// faces that close a gap. Higher values give fewer, larger charts (fewer
+    /// seams, more distortion to flatten out); lower values give more, flatter
+    /// charts. The default is `2.0`.
     pub max_chart_cost: f32,
 }
 
@@ -69,8 +74,9 @@ impl Default for UnwrapOptions {
 
 /// A unique UV1 unwrap packed into a `width` x `height` atlas.
 ///
-/// xatlas splits vertices along chart seams, so the output vertex arrays are a
+/// Vertices are split along chart seams, so the output vertex arrays are a
 /// superset of the input: they carry more vertices, re-indexed by [`indices`].
+/// Output triangle `i` is input triangle `i`.
 /// [`positions`], [`normals`], [`uv1`], [`atlas_index`], and [`xref`] are all
 /// index-parallel, one entry per output vertex. [`uv1`] is normalised to
 /// `[0, 1]`. Feed [`positions`], [`normals`], [`uv1`], and [`indices`] straight
@@ -83,8 +89,8 @@ impl Default for UnwrapOptions {
 /// [`atlas_index`]: Self::atlas_index
 /// [`xref`]: Self::xref
 pub struct UnwrapResult {
-    /// Atlas width in texels (the actual size xatlas packed into, which may be
-    /// smaller than a requested `resolution`).
+    /// Atlas width in texels: the extent the charts use, never more than a
+    /// requested `resolution`.
     pub width: u32,
     /// Atlas height in texels.
     pub height: u32,
@@ -106,8 +112,8 @@ pub struct UnwrapResult {
     pub normals: Vec<[f32; 3]>,
     /// Lightmap UV per output vertex, normalised to `[0, 1]` by the atlas size.
     pub uv1: Vec<[f32; 2]>,
-    /// Atlas page each output vertex was placed on. `u32::MAX` marks a vertex
-    /// xatlas could not place (its [`uv1`](Self::uv1) is meaningless).
+    /// Atlas page each output vertex was placed on. Triangles with no area are
+    /// placed too, collapsed to a point.
     pub atlas_index: Vec<u32>,
     /// Input vertex each output vertex came from. Use it to carry any other
     /// per-vertex attribute (art UV0, colour, tangents) onto the unwrapped mesh.
@@ -127,8 +133,6 @@ pub enum UnwrapError {
     NormalCountMismatch,
     /// An index points past the end of `positions`.
     IndexOutOfRange,
-    /// xatlas rejected the mesh.
-    Xatlas(String),
 }
 
 impl std::fmt::Display for UnwrapError {
@@ -142,7 +146,6 @@ impl std::fmt::Display for UnwrapError {
                 write!(f, "fewer normals than positions")
             }
             UnwrapError::IndexOutOfRange => write!(f, "an index is past the end of positions"),
-            UnwrapError::Xatlas(msg) => write!(f, "xatlas: {msg}"),
         }
     }
 }
@@ -173,32 +176,7 @@ pub fn unwrap_many(
 /// input triangle `i`.
 pub fn unwrap(input: &UnwrapInput, opts: &UnwrapOptions) -> Result<UnwrapResult, UnwrapError> {
     validate(input)?;
-    #[cfg(feature = "xatlas-oracle")]
-    return xatlas::unwrap(input, opts);
-    #[cfg(not(feature = "xatlas-oracle"))]
-    return native(input, opts);
-}
-
-/// [`unwrap`] through the native implementation, whatever the build's
-/// features. For comparing implementations; use [`unwrap`].
-#[doc(hidden)]
-pub fn unwrap_native(
-    input: &UnwrapInput,
-    opts: &UnwrapOptions,
-) -> Result<UnwrapResult, UnwrapError> {
-    validate(input)?;
-    native(input, opts)
-}
-
-/// [`unwrap`] through xatlas. For comparing implementations; use [`unwrap`].
-#[cfg(feature = "xatlas-oracle")]
-#[doc(hidden)]
-pub fn unwrap_xatlas(
-    input: &UnwrapInput,
-    opts: &UnwrapOptions,
-) -> Result<UnwrapResult, UnwrapError> {
-    validate(input)?;
-    xatlas::unwrap(input, opts)
+    Ok(unwrap_valid(input, opts))
 }
 
 fn validate(input: &UnwrapInput) -> Result<(), UnwrapError> {
@@ -220,7 +198,7 @@ fn validate(input: &UnwrapInput) -> Result<(), UnwrapError> {
     Ok(())
 }
 
-fn native(input: &UnwrapInput, opts: &UnwrapOptions) -> Result<UnwrapResult, UnwrapError> {
+fn unwrap_valid(input: &UnwrapInput, opts: &UnwrapOptions) -> UnwrapResult {
     let positions = input.positions;
     let indices = input.indices;
     let topo = mesh::topology(
@@ -314,7 +292,7 @@ fn native(input: &UnwrapInput, opts: &UnwrapOptions) -> Result<UnwrapResult, Unw
         Some(n) => xref.iter().map(|&v| n[v as usize]).collect(),
         None => compute_normals(&out_positions, &out_indices),
     };
-    Ok(UnwrapResult {
+    UnwrapResult {
         width: atlas.width,
         height: atlas.height,
         atlas_count: atlas.pages,
@@ -325,7 +303,7 @@ fn native(input: &UnwrapInput, opts: &UnwrapOptions) -> Result<UnwrapResult, Unw
         atlas_index,
         xref,
         indices: out_indices,
-    })
+    }
 }
 
 /// Area-weighted vertex normals for a mesh with no authored normals. Each face's

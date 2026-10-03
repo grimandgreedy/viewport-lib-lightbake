@@ -9,8 +9,9 @@ unique UV set (UV1). This crate produces UV1 and the CPU-side steps around a bak
 ## Unwrap
 
 `unwrap` takes a triangle mesh and returns a re-indexed mesh whose UV1 is a
-unique, non-overlapping atlas. It wraps [xatlas](https://github.com/jpcy/xatlas)
-(via `xatlas-rs-v2`).
+unique, non-overlapping atlas. It cuts the surface into charts, flattens each
+one (a plane projection where that is close enough, a least-squares conformal
+map where it is not), and packs the charts onto atlas pages as bit images.
 
 ```rust
 use viewport_lib_lightbake::{unwrap, UnwrapInput, UnwrapOptions};
@@ -27,9 +28,12 @@ let atlas = unwrap(
 // atlas.positions / normals / uv1 / indices are the re-indexed mesh (uv1 in [0, 1]).
 ```
 
-xatlas splits vertices along chart seams, so the output is a superset of the
-input. Each output vertex carries `xref`, the input vertex it came from, so any
-other attribute (UV0, colour, tangents) can be gathered onto the unwrapped mesh.
+Vertices are split along chart seams, so the output is a superset of the input,
+and output triangle `i` is input triangle `i`. Each output vertex carries
+`xref`, the input vertex it came from, so any other attribute (UV0, colour,
+tangents) can be gathered onto the unwrapped mesh.
+
+The chart growth follows the approach of [xatlas](https://github.com/jpcy/xatlas).
 
 ## The bake pipeline
 
@@ -45,7 +49,7 @@ other attribute (UV0, colour, tangents) can be gathered onto the unwrapped mesh.
 
 Steps 1, 4, and 5 are CPU-only and live here. Steps 2 and 3 are GPU steps in
 `viewport-lib`, a dev-dependency used only by the example; the library itself
-depends only on xatlas and `viewport-lib-io`.
+depends only on `viewport-lib-io`.
 
 `examples/lightmap_bake.rs` runs the whole pipeline end to end and writes
 before/after PPMs so the denoise is visible:
@@ -56,5 +60,5 @@ cargo run --release --example lightmap_bake
 
 ## Building
 
-xatlas' C++ source is vendored, so a C++ compiler is required (`xatlas-rs-v2`
-uses `cc` and `bindgen`). No submodules or system libraries are needed.
+Pure Rust: no C++ compiler, submodules or system libraries are needed, and the
+library builds for `wasm32-unknown-unknown`.

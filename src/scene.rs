@@ -126,8 +126,8 @@ impl SceneBakeJobPasses for BlockingPasses<'_> {
 pub struct SceneBakeOptions {
     /// Requested per-object unwrap atlas resolution (see [`UnwrapOptions::resolution`]).
     pub unwrap_resolution: u32,
-    /// Per-object unwrap density (see [`UnwrapOptions::texels_per_unit`]). 0 lets
-    /// xatlas estimate a density that fits one page.
+    /// Per-object unwrap density (see [`UnwrapOptions::texels_per_unit`]). 0
+    /// picks the highest density that fits one page.
     pub texels_per_unit: f32,
     /// Run the guided denoiser. Off keeps the raw Monte-Carlo bake.
     pub denoise: bool,
@@ -916,7 +916,7 @@ impl SceneBakeJob {
 
 /// Bake a whole scene into one shared lightmap atlas, unwrapping each object first.
 ///
-/// Unwraps every object (xatlas), then runs [`bake_scene_prepared`] over the
+/// Unwraps every object ([`unwrap`]), then runs [`bake_scene_prepared`] over the
 /// results. The returned [`SceneBake`] carries the unwrapped geometry per object
 /// (upload that, not the input mesh, so UV1 lines up) plus its atlas placement.
 ///

@@ -116,7 +116,7 @@ pub fn props(n: usize, big: usize, seed: u64) -> Vec<Object> {
 }
 
 /// Unwrap a mesh the way the showcase does: a fixed resolution and a 6-texel
-/// gutter, density left to xatlas.
+/// gutter, density left to the unwrap.
 pub fn unwrap_mesh(mesh: &Mesh, resolution: u32) -> UnwrapResult {
     unwrap(
         &UnwrapInput {

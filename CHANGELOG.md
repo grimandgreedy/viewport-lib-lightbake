@@ -41,6 +41,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   colour sigmas, and `--dump DIR` writes the atlases for a look by eye.
 
 ### Changed
+- `unwrap` is pure Rust and no longer needs a C++ compiler; the crate builds
+  for wasm. Charts are grown from seeds by normal deviation and seam cost,
+  flattened by plane projection or a least-squares conformal map, and packed
+  as bit images. Atlases differ from before, so existing bakes need re-baking.
+  On the viewport-lib showcase the unwrap is about 5x faster, curved meshes
+  get fewer charts and shorter seams, and texel density is more even. An atlas
+  now never exceeds `UnwrapOptions::resolution`; before, a `resolution` with no
+  `texels_per_unit` could come back larger. Output triangle `i` is input
+  triangle `i`.
+- `UnwrapError::Xatlas` is gone: an unwrap of a valid mesh no longer fails.
+- `UnwrapOptions::max_chart_cost` keeps its default of `2.0` and its meaning
+  (higher, fewer and larger charts), but its scale is the new unwrap's own.
 - `stitch` is about 4x faster. The solve stops once each channel's residual has
   fallen to `StitchParams::tolerance` of its start (new field, default `3e-5`)
   instead of running to float precision, and solves all three channels in one

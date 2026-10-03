@@ -2,19 +2,16 @@
 name = "viewport-lib-lightbake"
 version = "0.1.0"
 edition = "2024"
-description = "Offline lightmap bake tools for viewport-lib: UV1 unwrap and atlas packing via xatlas"
+description = "Offline lightmap bake tools for viewport-lib: UV1 unwrap, atlas packing, denoise, seam stitching and encode"
 readme = "README.md"
 license = "GPL-3.0-only"
 repository = "https://github.com/grimandgreedy/viewport-lib-lightbake"
 homepage = "https://github.com/grimandgreedy/viewport-lib-lightbake"
-keywords = ["3d", "lightmap", "bake", "uv", "xatlas"]
+keywords = ["3d", "lightmap", "bake", "uv", "unwrap"]
 categories = ["graphics", "rendering"]
 rust-version = "1.85"
 
 [dependencies]
-# The reference unwrap the native one is compared against, behind the
-# `xatlas-oracle` feature. Needs a C++ compiler.
-xatlas-rs-v2 = { version = "0.1.4", optional = true }
 # The neutral LightmapData the encode stage produces: a GPU-agnostic interchange
 # type shared with the importer side. default-features off keeps the file-format
 # loaders out; only the neutral data types are needed.
@@ -23,7 +20,7 @@ viewport-lib-io = { version = "0.8", default-features = false }
 # The end-to-end proof example ties this crate's unwrap to viewport-lib's texel
 # G-buffer pass and GI bake solve, so it needs the renderer (a wgpu leg + the
 # `bake` and `raytrace` features). Dev-only: the library itself is CPU-only and
-# depends on nothing but xatlas.
+# depends on nothing but viewport-lib-io.
 [dev-dependencies]
 pollster = "0.4"
 glam = "0.30"
@@ -50,9 +47,6 @@ harness = false
 required-features = ["gpu-bench"]
 
 [features]
-# Unwrap through xatlas instead of the native unwrap, and expose the xatlas
-# path for comparison.
-xatlas-oracle = ["dep:xatlas-rs-v2"]
 # Builds the GPU showcase bench. Enables nothing in the library.
 gpu-bench = []
 
