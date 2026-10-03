@@ -1,6 +1,6 @@
 //! Flattening charts into the plane.
 
-use super::mesh::{Topology, cross, dot, normalise};
+use super::mesh::{Topology, dot, normalise, plane_basis};
 
 /// One chart: a set of faces flattened together.
 pub(super) struct Chart {
@@ -55,27 +55,12 @@ pub(super) fn project(chart: &mut Chart, positions: &[[f32; 3]], topo: &Topology
             n[c] += fn_[c] * a;
         }
     }
-    let (t, b) = basis(normalise(n));
+    let (t, b) = plane_basis(normalise(n));
     for (uv, &w) in chart.uv.iter_mut().zip(&chart.verts) {
         let p = positions[w as usize];
         *uv = [dot(p, t), dot(p, b)];
     }
     chart.extent = fit_box(&mut chart.uv);
-}
-
-/// Two unit vectors spanning the plane normal to `n`, with `t x b = n` so a
-/// face wound counter-clockwise about `n` stays counter-clockwise in the plane.
-fn basis(n: [f32; 3]) -> ([f32; 3], [f32; 3]) {
-    let a = if n[0].abs() <= n[1].abs() && n[0].abs() <= n[2].abs() {
-        [1.0, 0.0, 0.0]
-    } else if n[1].abs() <= n[2].abs() {
-        [0.0, 1.0, 0.0]
-    } else {
-        [0.0, 0.0, 1.0]
-    };
-    let t = normalise(cross(a, n));
-    let b = cross(n, t);
-    (t, b)
 }
 
 /// Turn `uv` to the orientation with the smallest bounding-box area (one of

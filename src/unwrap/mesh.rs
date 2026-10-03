@@ -7,7 +7,6 @@ use std::collections::HashMap;
 pub(super) const NONE: u32 = u32::MAX;
 
 /// Connectivity of the input mesh, on welded vertices.
-#[allow(dead_code)]
 pub(super) struct Topology {
     /// Welded id per input vertex: the first input vertex within the weld
     /// tolerance of it.
@@ -222,6 +221,20 @@ pub(super) fn normalise(a: [f32; 3]) -> [f32; 3] {
     } else {
         [0.0, 0.0, 1.0]
     }
+}
+
+/// Two unit vectors spanning the plane normal to `n`, with `t x b = n`, so a
+/// face wound counter-clockwise about `n` stays counter-clockwise in the plane.
+pub(super) fn plane_basis(n: [f32; 3]) -> ([f32; 3], [f32; 3]) {
+    let a = if n[0].abs() <= n[1].abs() && n[0].abs() <= n[2].abs() {
+        [1.0, 0.0, 0.0]
+    } else if n[1].abs() <= n[2].abs() {
+        [0.0, 1.0, 0.0]
+    } else {
+        [0.0, 0.0, 1.0]
+    };
+    let t = normalise(cross(a, n));
+    (t, cross(n, t))
 }
 
 #[cfg(test)]

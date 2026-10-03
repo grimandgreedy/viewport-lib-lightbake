@@ -224,7 +224,13 @@ fn native(input: &UnwrapInput, opts: &UnwrapOptions) -> Result<UnwrapResult, Unw
         indices,
         mesh::default_tolerance(positions),
     );
-    let groups = segment::per_face(&topo);
+    let groups = segment::charts(
+        positions,
+        indices,
+        &topo,
+        opts.max_chart_cost,
+        input.normals.is_some(),
+    );
     let mut charts: Vec<param::Chart> = groups
         .into_iter()
         .map(|faces| param::Chart::new(faces, &topo, indices))
