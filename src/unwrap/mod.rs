@@ -57,6 +57,12 @@ pub struct UnwrapOptions {
     /// seams, more distortion to flatten out); lower values give more, flatter
     /// charts. The default is `2.0`.
     pub max_chart_cost: f32,
+    /// Vertices closer than this (in object units) count as one point when
+    /// working out which faces meet, so a mesh split at hard edges or UV seams
+    /// still charts as one surface. 0 uses a millionth of the mesh's
+    /// bounding-box diagonal, which joins only points that are the same up to
+    /// rounding.
+    pub weld_tolerance: f32,
 }
 
 impl Default for UnwrapOptions {
@@ -68,6 +74,7 @@ impl Default for UnwrapOptions {
             max_chart_size: 0,
             bilinear: true,
             max_chart_cost: 2.0,
+            weld_tolerance: 0.0,
         }
     }
 }
@@ -113,7 +120,9 @@ pub struct UnwrapResult {
     /// Lightmap UV per output vertex, normalised to `[0, 1]` by the atlas size.
     pub uv1: Vec<[f32; 2]>,
     /// Atlas page each output vertex was placed on. Triangles with no area are
-    /// placed too, collapsed to a point.
+    /// placed too, collapsed to a point. `u32::MAX` marks the vertices of
+    /// triangles left out by [`unwrap_ignoring`], whose [`uv1`](Self::uv1) is
+    /// a single point with no texels.
     pub atlas_index: Vec<u32>,
     /// Input vertex each output vertex came from. Use it to carry any other
     /// per-vertex attribute (art UV0, colour, tangents) onto the unwrapped mesh.
@@ -133,6 +142,9 @@ pub enum UnwrapError {
     NormalCountMismatch,
     /// An index points past the end of `positions`.
     IndexOutOfRange,
+    /// The `ignored` mask given to [`unwrap_ignoring`] does not have one entry
+    /// per triangle.
+    IgnoredCountMismatch,
 }
 
 impl std::fmt::Display for UnwrapError {
@@ -146,6 +158,9 @@ impl std::fmt::Display for UnwrapError {
                 write!(f, "fewer normals than positions")
             }
             UnwrapError::IndexOutOfRange => write!(f, "an index is past the end of positions"),
+            UnwrapError::IgnoredCountMismatch => {
+                write!(f, "the ignored mask does not have one entry per triangle")
+            }
         }
     }
 }
@@ -176,7 +191,24 @@ pub fn unwrap_many(
 /// input triangle `i`.
 pub fn unwrap(input: &UnwrapInput, opts: &UnwrapOptions) -> Result<UnwrapResult, UnwrapError> {
     validate(input)?;
-    Ok(unwrap_valid(input, opts))
+    Ok(unwrap_valid(input, opts, None))
+}
+
+/// [`unwrap`], leaving out the triangles whose entry in `ignored` (one per
+/// triangle) is `true`: geometry that is never lightmapped, such as glass,
+/// decals or moving parts. Left-out triangles keep their place in the output
+/// but take no atlas space: their vertices get page `u32::MAX` and a UV that
+/// covers no texels, and charts do not grow across them.
+pub fn unwrap_ignoring(
+    input: &UnwrapInput,
+    opts: &UnwrapOptions,
+    ignored: &[bool],
+) -> Result<UnwrapResult, UnwrapError> {
+    validate(input)?;
+    if ignored.len() != input.indices.len() / 3 {
+        return Err(UnwrapError::IgnoredCountMismatch);
+    }
+    Ok(unwrap_valid(input, opts, Some(ignored)))
 }
 
 fn validate(input: &UnwrapInput) -> Result<(), UnwrapError> {
@@ -198,15 +230,19 @@ fn validate(input: &UnwrapInput) -> Result<(), UnwrapError> {
     Ok(())
 }
 
-fn unwrap_valid(input: &UnwrapInput, opts: &UnwrapOptions) -> UnwrapResult {
+fn unwrap_valid(
+    input: &UnwrapInput,
+    opts: &UnwrapOptions,
+    ignored: Option<&[bool]>,
+) -> UnwrapResult {
     let positions = input.positions;
     let indices = input.indices;
-    let topo = mesh::topology(
-        positions,
-        input.normals,
-        indices,
-        mesh::default_tolerance(positions),
-    );
+    let tolerance = if opts.weld_tolerance > 0.0 {
+        opts.weld_tolerance
+    } else {
+        mesh::default_tolerance(positions)
+    };
+    let topo = mesh::topology(positions, input.normals, indices, tolerance, ignored);
     let groups = segment::charts(
         positions,
         indices,
@@ -270,7 +306,8 @@ fn unwrap_valid(input: &UnwrapInput, opts: &UnwrapOptions) -> UnwrapResult {
             };
             let id = *out_of.entry((v, owner)).or_insert_with(|| {
                 let (page, uv) = if ci == DEGENERATE {
-                    (0, [0.0, 0.0])
+                    let left_out = ignored.is_some_and(|i| i[f]);
+                    (if left_out { u32::MAX } else { 0 }, [0.0, 0.0])
                 } else {
                     let c = &charts[ci as usize];
                     let local = c.corners[k as usize * 3 + corner] as usize;

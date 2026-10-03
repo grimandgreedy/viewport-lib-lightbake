@@ -141,6 +141,13 @@ pub fn stitch_with_stats(
     // key: (min vkey, max vkey) -> list of (uv at min-key end, uv at max-key end)
     let mut edges: HashMap<(u64, u64), Vec<([f32; 2], [f32; 2])>> = HashMap::new();
     for tri in geom.indices.chunks_exact(3) {
+        // A triangle whose corners share one UV point (the unwrap collapses
+        // degenerate and left-out triangles that way) owns no texels, so its
+        // edges are not a side of any seam.
+        let uv = |k: usize| geom.uv1[tri[k] as usize];
+        if uv_close(uv(0), uv(1)) && uv_close(uv(0), uv(2)) {
+            continue;
+        }
         for e in 0..3 {
             let ia = tri[e] as usize;
             let ib = tri[(e + 1) % 3] as usize;

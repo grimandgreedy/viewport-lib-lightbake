@@ -8,6 +8,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `unwrap_ignoring`: `unwrap` with a per-triangle mask of geometry to leave out
+  of the lightmap (glass, decals, moving parts). Left-out triangles keep their
+  place in the output with page `u32::MAX` and no atlas space, and charts do not
+  grow across them. A mask of the wrong length is
+  `UnwrapError::IgnoredCountMismatch`.
+- `UnwrapOptions::weld_tolerance`: how close two vertices must be to count as
+  one point when charting, so a mesh split by a hairline crack still charts as
+  one surface. `0`, the default, joins only points equal up to rounding.
 - `scene`: `SceneBakeJob`, a prepared scene bake advanced a step at a time so an
   application keeps drawing while it bakes. Its GPU passes come through the new
   `SceneBakeJobPasses` trait, which starts each pass and then polls it;
@@ -86,6 +94,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `0.0` for the old filter. Denoise takes about 50% longer.
 
 ### Fixed
+- `stitch` no longer treats a triangle whose corners share one UV point as a
+  side of a seam. Such a triangle tied the chart edge next to it to the texel
+  under that point.
 - `stitch` results no longer vary slightly from run to run: seam edges were
   visited in hash-map order, which changed the order the seam terms were
   summed in.

@@ -172,6 +172,37 @@ fn single_chart_is_unchanged() {
 }
 
 #[test]
+fn a_triangle_collapsed_to_one_uv_is_not_a_seam() {
+    // A chart plus a triangle on its edge whose corners all share one UV, as
+    // the unwrap leaves degenerate and left-out triangles. The shared edge must
+    // not tie the chart's edge to whatever texel that point lands on.
+    let (w, h) = (8u32, 8u32);
+    let mut atlas = vec![[0.0, 0.0, 0.0, 0.0]; (w * h) as usize];
+    for (i, px) in atlas.iter_mut().enumerate() {
+        *px = [i as f32 * 0.01, 0.0, 0.0, 1.0];
+    }
+    let positions = vec![
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [1.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [0.5, -1.0, 0.0],
+    ];
+    let point = [4.5 / w as f32, 4.5 / h as f32];
+    let uv1 = vec![[0.1, 0.1], [0.9, 0.1], [0.9, 0.9], point, point, point];
+    let indices = vec![0u32, 1, 2, 3, 4, 5];
+    let geom = StitchGeometry {
+        positions: &positions,
+        uv1: &uv1,
+        indices: &indices,
+    };
+    let (out, stats) = stitch_with_stats(&atlas, w, h, &geom, &StitchParams::default());
+    assert_eq!(stats.seam_rows, 0);
+    assert_eq!(out, atlas);
+}
+
+#[test]
 fn default_stitch_matches_a_converged_solve() {
     // An unwrapped torus with a per-chart gain, so every seam has a step.
     // The default parameters must land within 1% of what the same solve reaches

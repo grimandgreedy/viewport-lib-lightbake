@@ -50,4 +50,6 @@ pub use scene::{
     bake_scene_prepared_with_progress, bake_scene_with_progress, rebake_scene_prepared,
     rebake_scene_prepared_with_progress,
 };
-pub use unwrap::{UnwrapError, UnwrapInput, UnwrapOptions, UnwrapResult, unwrap, unwrap_many};
+pub use unwrap::{
+    UnwrapError, UnwrapInput, UnwrapOptions, UnwrapResult, unwrap, unwrap_ignoring, unwrap_many,
+};

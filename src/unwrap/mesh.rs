@@ -21,8 +21,8 @@ pub(super) struct Topology {
     pub face_normal: Vec<[f32; 3]>,
     /// World area per face.
     pub face_area: Vec<f32>,
-    /// Faces with no area, or with two corners welded together. They take no
-    /// part in charting.
+    /// Faces that take no part in charting: those with no area, with two
+    /// corners welded together, or that the caller asked to leave out.
     pub degenerate: Vec<bool>,
 }
 
@@ -101,6 +101,7 @@ pub(super) fn topology(
     normals: Option<&[[f32; 3]]>,
     indices: &[u32],
     tolerance: f32,
+    ignored: Option<&[bool]>,
 ) -> Topology {
     let weld = weld(positions, tolerance);
     let faces = indices.len() / 3;
@@ -110,7 +111,7 @@ pub(super) fn topology(
     let mut face_normal = Vec::with_capacity(faces);
     let mut face_area = Vec::with_capacity(faces);
     let mut degenerate = Vec::with_capacity(faces);
-    for t in indices.chunks_exact(3) {
+    for (f, t) in indices.chunks_exact(3).enumerate() {
         let (a, b, c) = (
             positions[t[0] as usize],
             positions[t[1] as usize],
@@ -124,7 +125,11 @@ pub(super) fn topology(
             weld[t[1] as usize],
             weld[t[2] as usize],
         ];
-        let degen = area <= tiny_area || w[0] == w[1] || w[1] == w[2] || w[0] == w[2];
+        let degen = area <= tiny_area
+            || w[0] == w[1]
+            || w[1] == w[2]
+            || w[0] == w[2]
+            || ignored.is_some_and(|i| i[f]);
         face_normal.push(if degen {
             [0.0, 0.0, 1.0]
         } else {
@@ -458,7 +463,7 @@ mod tests {
     #[test]
     fn split_cube_welds_to_a_closed_manifold() {
         let (p, n, i) = split_cube();
-        let t = topology(&p, Some(&n), &i, default_tolerance(&p));
+        let t = topology(&p, Some(&n), &i, default_tolerance(&p), None);
         let mut ids = t.weld.clone();
         ids.sort();
         ids.dedup();
@@ -501,7 +506,7 @@ mod tests {
             [-0.5, -0.8, 0.0],
         ];
         let i = [0, 2, 1, 0, 1, 3, 1, 0, 4];
-        let t = topology(&p, None, &i, default_tolerance(&p));
+        let t = topology(&p, None, &i, default_tolerance(&p), None);
         let open = t.opposite.iter().filter(|&&o| o == NONE).count();
         assert_eq!(open, 9, "the shared edge and all outer edges are open");
     }
@@ -515,7 +520,7 @@ mod tests {
             [0.0, 1.0, 0.0],
         ];
         let i = [0, 1, 3, 0, 1, 2, 0, 0, 3];
-        let t = topology(&p, None, &i, default_tolerance(&p));
+        let t = topology(&p, None, &i, default_tolerance(&p), None);
         assert_eq!(t.degenerate, vec![false, true, true]);
         assert!(t.opposite[..3].iter().all(|&o| o == NONE));
     }

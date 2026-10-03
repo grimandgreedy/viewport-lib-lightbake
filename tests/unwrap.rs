@@ -1,4 +1,6 @@
-use viewport_lib_lightbake::{UnwrapError, UnwrapInput, UnwrapOptions, unwrap, unwrap_many};
+use viewport_lib_lightbake::{
+    UnwrapError, UnwrapInput, UnwrapOptions, unwrap, unwrap_ignoring, unwrap_many,
+};
 
 /// Axis-aligned unit cube centred at the origin: 8 shared corners, 12 triangles.
 fn cube() -> (Vec<[f32; 3]>, Vec<u32>) {
@@ -266,4 +268,97 @@ fn unwrap_many_matches_unwrap_in_order() {
         assert_eq!(got.indices, want.indices);
         assert_eq!((got.width, got.height), (want.width, want.height));
     }
+}
+
+/// An `n` x `n` grid of unit cells in the XY plane, centred on the origin.
+fn grid(n: u32) -> (Vec<[f32; 3]>, Vec<u32>) {
+    let mut p = Vec::new();
+    for j in 0..=n {
+        for i in 0..=n {
+            p.push([i as f32 - n as f32 / 2.0, j as f32 - n as f32 / 2.0, 0.0]);
+        }
+    }
+    let mut idx = Vec::new();
+    for j in 0..n {
+        for i in 0..n {
+            let a = j * (n + 1) + i;
+            idx.extend_from_slice(&[a, a + 1, a + n + 2, a, a + n + 2, a + n + 1]);
+        }
+    }
+    (p, idx)
+}
+
+#[test]
+fn ignored_triangles_take_no_atlas_space() {
+    let (positions, indices) = grid(8);
+    // Leave out the left half.
+    let ignored: Vec<bool> = indices
+        .chunks_exact(3)
+        .map(|t| t.iter().map(|&i| positions[i as usize][0]).sum::<f32>() < 0.0)
+        .collect();
+    let input = UnwrapInput {
+        positions: &positions,
+        normals: None,
+        indices: &indices,
+    };
+    let opts = UnwrapOptions {
+        texels_per_unit: 8.0,
+        ..Default::default()
+    };
+    let r = unwrap_ignoring(&input, &opts, &ignored).unwrap();
+    let whole = unwrap(&input, &opts).unwrap();
+    assert_eq!(r.indices.len(), indices.len(), "triangles keep their place");
+    for (t, &left_out) in r.indices.chunks_exact(3).zip(&ignored) {
+        let pages: Vec<u32> = t.iter().map(|&v| r.atlas_index[v as usize]).collect();
+        if left_out {
+            assert!(pages.iter().all(|&p| p == u32::MAX));
+            let uv = r.uv1[t[0] as usize];
+            assert!(t.iter().all(|&v| r.uv1[v as usize] == uv), "no UV area");
+        } else {
+            assert!(pages.iter().all(|&p| p == 0));
+        }
+    }
+    assert!(
+        r.width * r.height * 2 <= whole.width * whole.height + whole.height * 4,
+        "half the surface needs about half the atlas: {}x{} against {}x{}",
+        r.width,
+        r.height,
+        whole.width,
+        whole.height
+    );
+
+    assert!(matches!(
+        unwrap_ignoring(&input, &opts, &ignored[1..]),
+        Err(UnwrapError::IgnoredCountMismatch)
+    ));
+}
+
+#[test]
+fn weld_tolerance_joins_a_cracked_surface() {
+    // Two triangles of a quad whose shared edge is split by a hairline crack.
+    let positions = [
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [1.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0001],
+        [1.0, 1.0, 0.0001],
+        [0.0, 1.0, 0.0],
+    ];
+    let indices = [0u32, 1, 2, 3, 4, 5];
+    let input = UnwrapInput {
+        positions: &positions,
+        normals: None,
+        indices: &indices,
+    };
+    let exact = unwrap(&input, &UnwrapOptions::default()).unwrap();
+    let welded = unwrap(
+        &input,
+        &UnwrapOptions {
+            weld_tolerance: 0.001,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(exact.chart_count, 2, "the crack separates the triangles");
+    assert_eq!(welded.chart_count, 1, "welded, the quad is one chart");
 }

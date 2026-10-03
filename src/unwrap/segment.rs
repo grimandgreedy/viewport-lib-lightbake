@@ -728,7 +728,7 @@ mod tests {
     }
 
     fn check(p: &[[f32; 3]], idx: &[u32]) -> Vec<Vec<u32>> {
-        let topo = topology(p, None, idx, default_tolerance(p));
+        let topo = topology(p, None, idx, default_tolerance(p), None);
         let charts = charts(p, idx, &topo, 2.0, false);
         let mut seen = vec![0u32; idx.len() / 3];
         for chart in &charts {

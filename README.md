@@ -33,6 +33,9 @@ and output triangle `i` is input triangle `i`. Each output vertex carries
 `xref`, the input vertex it came from, so any other attribute (UV0, colour,
 tangents) can be gathered onto the unwrapped mesh.
 
+`unwrap_ignoring` takes a per-triangle mask of geometry to leave out of the
+lightmap; those triangles stay in the output but get no atlas space.
+
 The chart growth follows the approach of [xatlas](https://github.com/jpcy/xatlas).
 
 ## The bake pipeline

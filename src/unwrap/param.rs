@@ -604,7 +604,7 @@ mod tests {
     }
 
     fn flatten_all(p: &[[f32; 3]], idx: &[u32]) -> (Vec<Chart>, Stats) {
-        let topo = topology(p, None, idx, default_tolerance(p));
+        let topo = topology(p, None, idx, default_tolerance(p), None);
         let mut sets = FaceSets::new(idx.len() / 3);
         let mut out = Vec::new();
         let mut stats = Stats::default();
