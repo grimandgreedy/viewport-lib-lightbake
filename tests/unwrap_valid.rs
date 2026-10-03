@@ -7,10 +7,23 @@ mod fixture;
 #[path = "support/unwrap_check.rs"]
 mod unwrap_check;
 
-use viewport_lib_lightbake::unwrap;
+use viewport_lib_lightbake::{
+    UnwrapError, UnwrapInput, UnwrapOptions, UnwrapResult, unwrap_native,
+};
+
+type Unwrap = fn(&UnwrapInput, &UnwrapOptions) -> Result<UnwrapResult, UnwrapError>;
 
 #[test]
 fn every_case_unwraps_validly() {
+    check_all(viewport_lib_lightbake::unwrap);
+}
+
+#[test]
+fn native_unwraps_every_case_validly() {
+    check_all(unwrap_native);
+}
+
+fn check_all(unwrap: Unwrap) {
     let mut failures = Vec::new();
     println!(
         "{:<14} {:<17} {}",

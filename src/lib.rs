@@ -50,4 +50,9 @@ pub use scene::{
     bake_scene_prepared_with_progress, bake_scene_with_progress, rebake_scene_prepared,
     rebake_scene_prepared_with_progress,
 };
+#[doc(hidden)]
+pub use unwrap::unwrap_native;
+#[cfg(feature = "xatlas-oracle")]
+#[doc(hidden)]
+pub use unwrap::unwrap_xatlas;
 pub use unwrap::{UnwrapError, UnwrapInput, UnwrapOptions, UnwrapResult, unwrap, unwrap_many};

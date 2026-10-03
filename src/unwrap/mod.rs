@@ -1,6 +1,18 @@
-//! UV1 unwrap and atlas packing via xatlas.
+//! UV1 unwrap and atlas packing.
+//!
+//! The surface is welded and its adjacency built ([`mesh`]), cut into charts
+//! ([`segment`]), each chart flattened ([`param`]), and the charts packed onto
+//! atlas pages ([`atlas`]). The output re-indexes the mesh with vertices split
+//! wherever a vertex sits on more than one chart.
 
-use xatlas_rs_v2::{ChartOptions, IndexData, MeshData, MeshDecl, PackOptions, Xatlas};
+mod atlas;
+mod mesh;
+mod param;
+mod segment;
+#[cfg(feature = "xatlas-oracle")]
+mod xatlas;
+
+use std::collections::HashMap;
 
 /// Mesh geometry to unwrap. `positions` is one `[x, y, z]` per vertex; `indices`
 /// lists triangle corners into it. `normals`, if given, must be one per vertex
@@ -137,23 +149,54 @@ impl std::fmt::Display for UnwrapError {
 
 impl std::error::Error for UnwrapError {}
 
-/// Unwrap `input` into a unique, atlas-packed UV1 set.
-///
-/// Runs xatlas' chart-compute and pack over the mesh (no input UVs are needed;
-/// any given `normals` only hint chart seams) and returns a re-indexed mesh
-/// whose [`UnwrapResult::uv1`] gives every triangle its own non-overlapping spot
-/// in a `width` x `height` atlas.
 /// [`unwrap`] several meshes at once, one per thread (up to
 /// [`threads`](crate::threads)). Results come back in input order. Each mesh is
-/// an independent xatlas run, so this is the way to cut setup time for a scene:
-/// the whole call takes about as long as its slowest mesh.
+/// an independent unwrap, so this is the way to cut setup time for a scene: the
+/// whole call takes about as long as its slowest mesh.
 pub fn unwrap_many(
     jobs: &[(UnwrapInput<'_>, UnwrapOptions)],
 ) -> Vec<Result<UnwrapResult, UnwrapError>> {
     crate::par::map(jobs, |_, (input, opts)| unwrap(input, opts))
 }
 
+/// Unwrap `input` into a unique, atlas-packed UV1 set.
+///
+/// Cuts the mesh into charts, flattens and packs them (no input UVs are
+/// needed; any given `normals` only hint chart seams) and returns a re-indexed
+/// mesh whose [`UnwrapResult::uv1`] gives every triangle its own
+/// non-overlapping spot in a `width` x `height` atlas. Output triangle `i` is
+/// input triangle `i`.
 pub fn unwrap(input: &UnwrapInput, opts: &UnwrapOptions) -> Result<UnwrapResult, UnwrapError> {
+    validate(input)?;
+    #[cfg(feature = "xatlas-oracle")]
+    return xatlas::unwrap(input, opts);
+    #[cfg(not(feature = "xatlas-oracle"))]
+    return native(input, opts);
+}
+
+/// [`unwrap`] through the native implementation, whatever the build's
+/// features. For comparing implementations; use [`unwrap`].
+#[doc(hidden)]
+pub fn unwrap_native(
+    input: &UnwrapInput,
+    opts: &UnwrapOptions,
+) -> Result<UnwrapResult, UnwrapError> {
+    validate(input)?;
+    native(input, opts)
+}
+
+/// [`unwrap`] through xatlas. For comparing implementations; use [`unwrap`].
+#[cfg(feature = "xatlas-oracle")]
+#[doc(hidden)]
+pub fn unwrap_xatlas(
+    input: &UnwrapInput,
+    opts: &UnwrapOptions,
+) -> Result<UnwrapResult, UnwrapError> {
+    validate(input)?;
+    xatlas::unwrap(input, opts)
+}
+
+fn validate(input: &UnwrapInput) -> Result<(), UnwrapError> {
     if input.positions.is_empty() || input.indices.is_empty() {
         return Err(UnwrapError::EmptyMesh);
     }
@@ -169,102 +212,94 @@ pub fn unwrap(input: &UnwrapInput, opts: &UnwrapOptions) -> Result<UnwrapResult,
     if input.indices.iter().any(|&i| i as usize >= vertex_count) {
         return Err(UnwrapError::IndexOutOfRange);
     }
+    Ok(())
+}
 
-    // xatlas reads position/normal/uv data as raw byte slices with a stride.
-    let pos_bytes: &[u8] = bytemuck_cast(input.positions);
-    let nrm_bytes: Option<&[u8]> = input.normals.map(bytemuck_cast);
-
-    // The decl borrows the byte slices for as long as the atlas lives, so it is
-    // declared before the atlas (dropped after it).
-    let decl = MeshDecl {
-        vertex_position_data: MeshData::WithStride {
-            data: pos_bytes,
-            stride: 12,
-        },
-        vertex_normal_data: nrm_bytes.map(|d| MeshData::WithStride {
-            data: d,
-            stride: 12,
-        }),
-        index_data: Some(IndexData::U32(input.indices)),
-        ..Default::default()
-    };
-
-    let mut atlas = Xatlas::new();
-    atlas
-        .add_mesh(&decl)
-        .map_err(|e| UnwrapError::Xatlas(format!("{e:?}")))?;
-
-    let chart_opts = ChartOptions {
-        // A given normal set is a facing hint, not a UV set: respect normal
-        // seams, do not treat the input as authored UVs.
-        use_input_mesh_uvs: false,
-        fix_winding: true,
-        max_cost: opts.max_chart_cost,
-        ..Default::default()
-    };
-    let pack_opts = PackOptions {
-        resolution: opts.resolution,
-        texels_per_unit: opts.texels_per_unit,
-        padding: opts.padding,
-        max_chart_size: opts.max_chart_size,
-        bilinear: opts.bilinear,
-        ..Default::default()
-    };
-    atlas.generate(&chart_opts, &pack_opts);
-
-    let width = atlas.width();
-    let height = atlas.height();
-    if width == 0 || height == 0 {
-        return Err(UnwrapError::Xatlas("packed to an empty atlas".into()));
+fn native(input: &UnwrapInput, opts: &UnwrapOptions) -> Result<UnwrapResult, UnwrapError> {
+    let positions = input.positions;
+    let indices = input.indices;
+    let topo = mesh::topology(
+        positions,
+        input.normals,
+        indices,
+        mesh::default_tolerance(positions),
+    );
+    let groups = segment::per_face(&topo);
+    let mut charts: Vec<param::Chart> = groups
+        .into_iter()
+        .map(|faces| param::Chart::new(faces, &topo, indices))
+        .collect();
+    for c in &mut charts {
+        param::project(c, positions, &topo);
     }
-    let inv_w = 1.0 / width as f32;
-    let inv_h = 1.0 / height as f32;
+    let area: f32 = charts
+        .iter()
+        .flat_map(|c| &c.faces)
+        .map(|&f| topo.face_area[f as usize])
+        .sum();
+    let extents: Vec<[f32; 2]> = charts.iter().map(|c| c.extent).collect();
+    let atlas = atlas::pack(&extents, area, opts);
+    let (inv_w, inv_h) = (1.0 / atlas.width as f32, 1.0 / atlas.height as f32);
 
-    let meshes = atlas.meshes();
-    let mesh = meshes
-        .first()
-        .ok_or_else(|| UnwrapError::Xatlas("no output mesh".into()))?;
-
-    let out_count = mesh.vertex_array.len();
-    let mut positions = Vec::with_capacity(out_count);
-    let mut uv1 = Vec::with_capacity(out_count);
-    let mut atlas_index = Vec::with_capacity(out_count);
-    let mut xref = Vec::with_capacity(out_count);
-    for v in &mesh.vertex_array {
-        let src = v.xref as usize;
-        positions.push(input.positions[src]);
-        // xatlas hands back UVs in atlas-texel space; normalise to [0, 1].
-        uv1.push([v.uv[0] * inv_w, v.uv[1] * inv_h]);
-        atlas_index.push(if v.atlas_index < 0 {
-            u32::MAX
-        } else {
-            v.atlas_index as u32
-        });
-        xref.push(v.xref);
+    // Chart and slot within it per face; degenerate faces get a chart id past
+    // the real ones and collapse to a point.
+    const DEGENERATE: u32 = u32::MAX;
+    let mut face_slot = vec![(DEGENERATE, 0u32); indices.len() / 3];
+    for (ci, c) in charts.iter().enumerate() {
+        for (k, &f) in c.faces.iter().enumerate() {
+            face_slot[f as usize] = (ci as u32, k as u32);
+        }
     }
 
-    let indices: Vec<u32> = mesh.index_array.to_vec();
+    let mut out_of: HashMap<(u32, u32), u32> = HashMap::with_capacity(positions.len() * 2);
+    let mut out_positions = Vec::with_capacity(positions.len());
+    let mut uv1 = Vec::with_capacity(positions.len());
+    let mut atlas_index = Vec::with_capacity(positions.len());
+    let mut xref = Vec::with_capacity(positions.len());
+    let mut out_indices = Vec::with_capacity(indices.len());
+    for (f, &(ci, k)) in face_slot.iter().enumerate() {
+        for corner in 0..3 {
+            let v = indices[f * 3 + corner];
+            let owner = if ci == DEGENERATE {
+                charts.len() as u32 + f as u32
+            } else {
+                ci
+            };
+            let id = *out_of.entry((v, owner)).or_insert_with(|| {
+                let (page, uv) = if ci == DEGENERATE {
+                    (0, [0.0, 0.0])
+                } else {
+                    let c = &charts[ci as usize];
+                    let local = c.corners[k as usize * 3 + corner] as usize;
+                    let p = atlas.placed[ci as usize];
+                    let t = p.texel(c.uv[local], c.extent);
+                    (p.page, [t[0] * inv_w, t[1] * inv_h])
+                };
+                out_positions.push(positions[v as usize]);
+                uv1.push(uv);
+                atlas_index.push(page);
+                xref.push(v);
+                xref.len() as u32 - 1
+            });
+            out_indices.push(id);
+        }
+    }
 
     let normals = match input.normals {
-        Some(n) => mesh
-            .vertex_array
-            .iter()
-            .map(|v| n[v.xref as usize])
-            .collect(),
-        None => compute_normals(&positions, &indices),
+        Some(n) => xref.iter().map(|&v| n[v as usize]).collect(),
+        None => compute_normals(&out_positions, &out_indices),
     };
-
     Ok(UnwrapResult {
-        width,
-        height,
-        atlas_count: atlas.atlas_count(),
-        chart_count: atlas.chart_count(),
-        positions,
+        width: atlas.width,
+        height: atlas.height,
+        atlas_count: atlas.pages,
+        chart_count: charts.len() as u32,
+        positions: out_positions,
         normals,
         uv1,
         atlas_index,
         xref,
-        indices,
+        indices: out_indices,
     })
 }
 
@@ -305,13 +340,4 @@ fn compute_normals(positions: &[[f32; 3]], indices: &[u32]) -> Vec<[f32; 3]> {
         }
     }
     acc
-}
-
-/// Reinterpret a slice of `[f32; N]` as bytes without an external dependency.
-/// `T` here is always `[f32; 3]`, which is `#[repr(Rust)]` but has no padding and
-/// is `Copy`, so a flat byte view is sound and matches xatlas' stride reads.
-fn bytemuck_cast<const N: usize>(data: &[[f32; N]]) -> &[u8] {
-    // SAFETY: `[f32; N]` is a contiguous block of `N * 4` bytes with no padding;
-    // the resulting slice covers exactly `data`'s bytes and shares its lifetime.
-    unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, std::mem::size_of_val(data)) }
 }
