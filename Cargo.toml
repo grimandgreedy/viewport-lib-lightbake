@@ -12,8 +12,8 @@ categories = ["graphics", "rendering"]
 rust-version = "1.85"
 
 [dependencies]
-# The reference unwrap the native one is compared against. Needs a C++
-# compiler; build with `--no-default-features` to leave it out.
+# The reference unwrap the native one is compared against, behind the
+# `xatlas-oracle` feature. Needs a C++ compiler.
 xatlas-rs-v2 = { version = "0.1.4", optional = true }
 # The neutral LightmapData the encode stage produces: a GPU-agnostic interchange
 # type shared with the importer side. default-features off keeps the file-format
@@ -50,7 +50,6 @@ harness = false
 required-features = ["gpu-bench"]
 
 [features]
-default = ["xatlas-oracle"]
 # Unwrap through xatlas instead of the native unwrap, and expose the xatlas
 # path for comparison.
 xatlas-oracle = ["dep:xatlas-rs-v2"]

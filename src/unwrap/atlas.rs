@@ -112,16 +112,13 @@ pub(super) fn pack(charts: &[Chart], area: f32, opts: &UnwrapOptions) -> Atlas {
 /// and charts spill onto more pages; without one, everything goes on one page
 /// whose width is chosen so the result is roughly square.
 fn pack_at(charts: &[Chart], tpu: f32, limit: Option<u32>, margin: u32, max_chart: u32) -> Atlas {
-    let images: Vec<[Image; 2]> = charts
-        .iter()
-        .map(|c| {
-            let scale = chart_scale(c.extent, tpu, limit, margin, max_chart);
-            [
-                Image::of(c, scale, false, margin),
-                Image::of(c, scale, true, margin),
-            ]
-        })
-        .collect();
+    let images: Vec<[Image; 2]> = crate::par::map(charts, |_, c| {
+        let scale = chart_scale(c.extent, tpu, limit, margin, max_chart);
+        [
+            Image::of(c, scale, false, margin),
+            Image::of(c, scale, true, margin),
+        ]
+    });
     let mut order: Vec<usize> = (0..charts.len()).collect();
     order.sort_by(|&a, &b| {
         let key = |i: usize| {

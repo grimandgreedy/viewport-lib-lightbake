@@ -156,7 +156,12 @@ impl std::error::Error for UnwrapError {}
 pub fn unwrap_many(
     jobs: &[(UnwrapInput<'_>, UnwrapOptions)],
 ) -> Vec<Result<UnwrapResult, UnwrapError>> {
-    crate::par::map(jobs, |_, (input, opts)| unwrap(input, opts))
+    // Each unwrap splits its own work too; share the threads out so the two
+    // levels do not multiply.
+    let budget = (crate::threads() / jobs.len().max(1)).max(1);
+    crate::par::map(jobs, |_, (input, opts)| {
+        crate::par::with_budget(budget, || unwrap(input, opts))
+    })
 }
 
 /// Unwrap `input` into a unique, atlas-packed UV1 set.
@@ -231,20 +236,28 @@ fn native(input: &UnwrapInput, opts: &UnwrapOptions) -> Result<UnwrapResult, Unw
         opts.max_chart_cost,
         input.normals.is_some(),
     );
-    let mut sets = mesh::FaceSets::new(indices.len() / 3);
-    let mut stats = param::Stats::default();
-    let mut charts = Vec::with_capacity(groups.len());
-    for faces in groups {
-        param::flatten(
-            faces,
-            positions,
-            indices,
-            &topo,
-            &mut sets,
-            &mut charts,
-            &mut stats,
-        );
-    }
+    // Charts flatten independently: spread them over threads in blocks, each
+    // with its own scratch, and gather them back in order.
+    let mut groups = groups;
+    let block = groups.len().div_ceil(crate::threads() * 4).max(1);
+    let flattened = crate::par::map_blocks(&mut groups, block, |_, block| {
+        let mut sets = mesh::FaceSets::new(indices.len() / 3);
+        let mut stats = param::Stats::default();
+        let mut out = Vec::with_capacity(block.len());
+        for faces in block.iter_mut() {
+            param::flatten(
+                std::mem::take(faces),
+                positions,
+                indices,
+                &topo,
+                &mut sets,
+                &mut out,
+                &mut stats,
+            );
+        }
+        out
+    });
+    let charts: Vec<param::Chart> = flattened.into_iter().flatten().collect();
     let area: f32 = charts
         .iter()
         .flat_map(|c| &c.faces)

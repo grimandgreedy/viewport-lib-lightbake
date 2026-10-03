@@ -360,6 +360,10 @@ fn unwrap_with_progress(
         .expect("scene bake unwrap")
     };
     let workers = crate::threads().min(total);
+    // Each unwrap splits its own work too; share the threads out so the two
+    // levels do not multiply.
+    let budget = (crate::threads() / workers.max(1)).max(1);
+    let run = |obj: &SceneBakeObject<'_>| crate::par::with_budget(budget, || run(obj));
     if workers <= 1 {
         let mut out = Vec::with_capacity(total);
         for (i, obj) in objects.iter().enumerate() {
