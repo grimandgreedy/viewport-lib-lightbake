@@ -457,9 +457,11 @@ fn scene(args: &Args) {
 /// unwrap and, when built with `xatlas-oracle`, for xatlas.
 fn unwrap_table(args: &Args) {
     type Unwrap = fn(&UnwrapInput, &UnwrapOptions) -> Result<UnwrapResult, UnwrapError>;
-    let mut paths: Vec<(&str, Unwrap)> = vec![("native", viewport_lib_lightbake::unwrap_native)];
-    #[cfg(feature = "xatlas-oracle")]
-    paths.push(("xatlas", viewport_lib_lightbake::unwrap_xatlas));
+    let paths: Vec<(&str, Unwrap)> = vec![
+        ("native", viewport_lib_lightbake::unwrap_native),
+        #[cfg(feature = "xatlas-oracle")]
+        ("xatlas", viewport_lib_lightbake::unwrap_xatlas),
+    ];
     println!(
         "unwrap test set, {} thread(s), fastest of {} run(s)\n",
         viewport_lib_lightbake::threads(),

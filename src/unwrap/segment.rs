@@ -42,6 +42,7 @@ pub(super) fn charts(
     have_normals: bool,
 ) -> Vec<Vec<u32>> {
     let mut s = Segmenter::new(positions, indices, topo, have_normals);
+    s.max_cost = max_cost;
     s.planar_charts();
     let first_clustered = s.charts.len();
     s.place_seeds(max_cost * 0.5);
@@ -107,6 +108,10 @@ struct Segmenter<'a> {
     indices: &'a [u32],
     topo: &'a Topology,
     have_normals: bool,
+    /// The cost limit. It also bounds how far (`1 - cos`) any face of a merged
+    /// chart may turn from the merged normal, so a low limit keeps merged
+    /// charts flat too.
+    max_cost: f32,
     region_of: Vec<u32>,
     regions: Vec<Region>,
     /// Regions by area, largest first: the order seeds are taken in.
@@ -171,6 +176,7 @@ impl<'a> Segmenter<'a> {
             indices,
             topo,
             have_normals,
+            max_cost: f32::INFINITY,
             region_of,
             regions,
             seed_order,
@@ -588,7 +594,11 @@ impl<'a> Segmenter<'a> {
             .iter()
             .map(|&f| dot(self.topo.face_normal[f as usize], normal))
             .fold(f32::MAX, f32::min);
-        if facing <= MIN_FACING || self.boundary_crosses(&faces, normal) {
+        let deviation = 1.0 - facing;
+        if facing <= MIN_FACING
+            || deviation > self.max_cost
+            || self.boundary_crosses(&faces, normal)
+        {
             return false;
         }
         let cb = self.charts[b].take().unwrap();

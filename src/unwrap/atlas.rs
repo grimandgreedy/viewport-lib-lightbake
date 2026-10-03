@@ -45,16 +45,39 @@ pub(super) struct Atlas {
     pub placed: Vec<Placed>,
 }
 
+/// Ranking of a candidate position: the used extent's longer side, its area,
+/// row, column.
+type Key = (u64, u64, u32, u32);
+
+trait KeyMax {
+    const MAX: Self;
+}
+
+impl KeyMax for Key {
+    const MAX: Key = (u64::MAX, u64::MAX, u32::MAX, u32::MAX);
+}
+
+/// Empty texels kept around each chart's image, and whether the image covers
+/// what bilinear filtering reads rather than only what the chart covers.
+#[derive(Clone, Copy, Debug)]
+struct Gutter {
+    padding: u32,
+    bilinear: bool,
+}
+
 /// Fraction of a page the first density guess aims to cover.
 const FIRST_GUESS_FILL: f32 = 0.6;
 
 /// Pack `charts` (total surface `area`) by `opts`.
 pub(super) fn pack(charts: &[Chart], area: f32, opts: &UnwrapOptions) -> Atlas {
-    let margin = opts.padding + opts.bilinear as u32;
+    let gutter = Gutter {
+        padding: opts.padding,
+        bilinear: opts.bilinear,
+    };
     let max_chart = opts.max_chart_size;
     if opts.texels_per_unit > 0.0 {
         let limit = (opts.resolution > 0).then_some(opts.resolution);
-        return pack_at(charts, opts.texels_per_unit, limit, margin, max_chart);
+        return pack_at(charts, opts.texels_per_unit, limit, gutter, max_chart);
     }
     // No density given: find the densest that still fits one page.
     let res = if opts.resolution > 0 {
@@ -62,7 +85,7 @@ pub(super) fn pack(charts: &[Chart], area: f32, opts: &UnwrapOptions) -> Atlas {
     } else {
         1024
     };
-    let at = |tpu: f32| pack_at(charts, tpu, Some(res), margin, max_chart);
+    let at = |tpu: f32| pack_at(charts, tpu, Some(res), gutter, max_chart);
     let mut tpu = (FIRST_GUESS_FILL * (res as f32).powi(2) / area.max(1e-30)).sqrt();
     let mut atlas = at(tpu);
     let (mut good, mut bad);
@@ -111,12 +134,18 @@ pub(super) fn pack(charts: &[Chart], area: f32, opts: &UnwrapOptions) -> Atlas {
 /// Pack at `tpu` texels per unit. With a `limit`, pages are at most that size
 /// and charts spill onto more pages; without one, everything goes on one page
 /// whose width is chosen so the result is roughly square.
-fn pack_at(charts: &[Chart], tpu: f32, limit: Option<u32>, margin: u32, max_chart: u32) -> Atlas {
+fn pack_at(
+    charts: &[Chart],
+    tpu: f32,
+    limit: Option<u32>,
+    gutter: Gutter,
+    max_chart: u32,
+) -> Atlas {
     let images: Vec<[Image; 2]> = crate::par::map(charts, |_, c| {
-        let scale = chart_scale(c.extent, tpu, limit, margin, max_chart);
+        let scale = chart_scale(c.extent, tpu, limit, gutter, max_chart);
         [
-            Image::of(c, scale, false, margin),
-            Image::of(c, scale, true, margin),
+            Image::of(c, scale, false, gutter),
+            Image::of(c, scale, true, gutter),
         ]
     });
     let mut order: Vec<usize> = (0..charts.len()).collect();
@@ -130,32 +159,49 @@ fn pack_at(charts: &[Chart], tpu: f32, limit: Option<u32>, margin: u32, max_char
     match limit {
         Some(l) => place(&images, &order, l, Some(l)),
         None => {
+            // No page limit: try a range of page widths around the square one
+            // and keep whichever packs into the smallest area without one side
+            // reaching twice the other (or the squarest, if none manages).
             let area: f64 = images.iter().map(|i| i[0].w as f64 * i[0].h as f64).sum();
             let widest = images.iter().map(|i| i[0].w.min(i[1].w)).max().unwrap_or(1);
-            let mut width = ((area / 0.8).sqrt().ceil() as u32).max(widest).max(1);
-            let mut atlas = place(&images, &order, width, None);
-            for _ in 0..3 {
-                if atlas.height <= atlas.width + atlas.width / 4 {
-                    break;
+            let square = area.sqrt();
+            let size = |a: &Atlas| a.width as u64 * a.height as u64;
+            let aspect = |a: &Atlas| a.width.max(a.height) as f32 / a.width.min(a.height) as f32;
+            let mut best: Option<Atlas> = None;
+            let mut squarest: Option<Atlas> = None;
+            for f in [0.7, 0.8, 0.9, 1.0, 1.1, 1.25, 1.4, 1.6] {
+                let width = ((square * f).ceil() as u32).max(widest).max(1);
+                let atlas = place(&images, &order, width, None);
+                if aspect(&atlas) <= 2.0 && best.as_ref().is_none_or(|b| size(&atlas) < size(b)) {
+                    best = Some(atlas);
+                } else if best.is_none()
+                    && squarest.as_ref().is_none_or(|b| aspect(&atlas) < aspect(b))
+                {
+                    squarest = Some(atlas);
                 }
-                width = ((width as f64 * atlas.height as f64).sqrt().ceil() as u32).max(widest);
-                atlas = place(&images, &order, width, None);
             }
-            atlas
+            best.or(squarest).unwrap()
         }
     }
 }
 
 /// Texels per unit for one chart: `tpu`, reduced if the chart would not fit a
 /// page or would exceed `max_chart` texels.
-fn chart_scale(extent: [f32; 2], tpu: f32, limit: Option<u32>, margin: u32, max_chart: u32) -> f32 {
+fn chart_scale(
+    extent: [f32; 2],
+    tpu: f32,
+    limit: Option<u32>,
+    gutter: Gutter,
+    max_chart: u32,
+) -> f32 {
     let longest = extent[0].max(extent[1]);
     if longest <= 0.0 {
         return tpu;
     }
     let mut scale = tpu;
     if let Some(l) = limit {
-        let room = l.saturating_sub(2 * margin + 1).max(1) as f32;
+        let edge = gutter.padding + gutter.bilinear as u32;
+        let room = l.saturating_sub(2 * edge + 1).max(1) as f32;
         if longest * scale > room {
             scale = room / longest * (1.0 - 1e-6);
         }
@@ -177,14 +223,14 @@ fn place(images: &[[Image; 2]], order: &[usize], width: u32, height: Option<u32>
         };
         images.len()
     ];
+    let (mut lo, mut hi) = ([u32::MAX; 2], [0u32; 2]);
     for &i in order {
         let mut best: Option<(u32, u32, u32, usize)> = None;
-        let mut best_key = (u32::MAX, u32::MAX);
+        let mut best_key = Key::MAX;
         for (p, page) in pages.iter().enumerate() {
             for turn in 0..2 {
                 let im = &images[i][turn];
-                if let Some((x, y)) = page.find(im) {
-                    let key = (y + im.h, x + im.w);
+                if let Some((x, y, key)) = page.find(im) {
                     if key < best_key {
                         best_key = key;
                         best = Some((p as u32, x, y, turn));
@@ -205,7 +251,7 @@ fn place(images: &[[Image; 2]], order: &[usize], width: u32, height: Option<u32>
                 } else {
                     1
                 };
-                let (x, y) = pages[p]
+                let (x, y, _) = pages[p]
                     .find(&images[i][turn])
                     .expect("an empty page holds any chart scaled to fit it");
                 (p as u32, x, y, turn)
@@ -213,15 +259,27 @@ fn place(images: &[[Image; 2]], order: &[usize], width: u32, height: Option<u32>
         };
         let im = &images[i][turn];
         pages[p as usize].set(im, x, y);
+        let pad = im.padding;
+        lo = [lo[0].min(x + pad), lo[1].min(y + pad)];
+        hi = [hi[0].max(x + im.w - pad), hi[1].max(y + im.h - pad)];
         placed[i] = Placed {
             page: p,
-            origin: [(x + im.margin) as f32, (y + im.margin) as f32],
+            origin: [x as f32 + im.inset, y as f32 + im.inset],
             scale: im.scale,
             turned: turn == 1,
         };
     }
-    let width = pages.iter().map(|p| p.used_w).max().unwrap_or(1).max(1);
-    let height = pages.iter().map(|p| p.used_h).max().unwrap_or(1).max(1);
+    // Crop to what the charts themselves cover: the gutter is only needed
+    // between charts, not around the outside.
+    if lo[0] > hi[0] {
+        lo = [0, 0];
+        hi = [1, 1];
+    }
+    for p in &mut placed {
+        p.origin = [p.origin[0] - lo[0] as f32, p.origin[1] - lo[1] as f32];
+    }
+    let width = (hi[0] - lo[0]).max(1);
+    let height = (hi[1] - lo[1]).max(1);
     Atlas {
         width,
         height,
@@ -241,23 +299,45 @@ struct Image {
     left: Vec<u32>,
     right: Vec<u32>,
     scale: f32,
-    margin: u32,
+    /// Texels from the image's corner to the chart's origin.
+    inset: f32,
+    padding: u32,
 }
 
 impl Image {
-    fn of(chart: &Chart, scale: f32, turned: bool, margin: u32) -> Image {
+    fn of(chart: &Chart, scale: f32, turned: bool, gutter: Gutter) -> Image {
         let e = chart.extent;
         let (ew, eh) = if turned { (e[1], e[0]) } else { (e[0], e[1]) };
-        let rw = (ew * scale).floor() as usize + 1;
-        let rh = (eh * scale).floor() as usize + 1;
-        let m = margin as usize;
+        // A texel belongs to the chart when the square of half-width `reach`
+        // around its centre overlaps the chart: half a texel for the texels the
+        // chart covers, a whole texel for every texel bilinear filtering of the
+        // chart reads. For bilinear the chart starts on a texel centre, so
+        // nothing left of or below it is read.
+        let (reach, shift) = if gutter.bilinear {
+            (1.0f32, 0.5f32)
+        } else {
+            (0.5, 0.0)
+        };
+        let cells = |len: f32| (shift + len * scale + reach - 0.5).ceil().max(1.0) as usize;
+        let (rw, rh) = (cells(ew), cells(eh));
+        let m = gutter.padding as usize;
         let (w, h) = (rw + 2 * m, rh + 2 * m);
         let words = w.div_ceil(64);
         // Raw coverage, in rows of image width so it can be shifted in place.
         let mut raw = vec![0u64; words * rh];
         let to_texel = |p: [f32; 2]| {
             let q = if turned { [e[1] - p[1], p[0]] } else { p };
-            [q[0] * scale, q[1] * scale]
+            [q[0] * scale + shift, q[1] * scale + shift]
+        };
+        // First and last texel whose reach overlaps `lo..hi` (strictly).
+        let range = |lo: f32, hi: f32, n: usize| {
+            let first = ((lo - 0.5 - reach).floor() + 1.0).max(0.0) as usize;
+            let last = (hi + reach - 0.5).ceil() - 1.0;
+            if last < 0.0 {
+                return None;
+            }
+            let last = (last as usize).min(n - 1);
+            (first <= last).then_some((first, last))
         };
         for tri in chart.corners.chunks_exact(3) {
             let t = [
@@ -267,18 +347,20 @@ impl Image {
             ];
             let lo = t.iter().map(|p| p[1]).fold(f32::MAX, f32::min);
             let hi = t.iter().map(|p| p[1]).fold(f32::MIN, f32::max);
-            let y0 = (lo.floor().max(0.0) as usize).min(rh - 1);
-            let y1 = (hi.floor().max(0.0) as usize).min(rh - 1);
+            let Some((y0, y1)) = range(lo, hi, rh) else {
+                continue;
+            };
             for y in y0..=y1 {
-                let Some((x0, x1)) = span(&t, y as f32) else {
+                let centre = y as f32 + 0.5;
+                let Some((a, b)) = span(&t, centre - reach, centre + reach) else {
                     continue;
                 };
-                let x0 = (x0.floor().max(0.0) as usize).min(rw - 1);
-                let x1 = (x1.floor().max(0.0) as usize).min(rw - 1);
-                fill_bits(&mut raw[y * words..(y + 1) * words], x0, x1);
+                if let Some((x0, x1)) = range(a, b, rw) {
+                    fill_bits(&mut raw[y * words..(y + 1) * words], x0, x1);
+                }
             }
         }
-        // Grow by the margin: raw texel x sits at x + m and covers the square
+        // Grow by the padding: raw texel x sits at x + m and covers the square
         // of m around it, so image texels x..=x + 2m in rows y..=y + 2m.
         let mut wide = vec![0u64; words * rh];
         for y in 0..rh {
@@ -315,7 +397,8 @@ impl Image {
             left,
             right,
             scale,
-            margin,
+            inset: gutter.padding as f32 + shift,
+            padding: gutter.padding,
         }
     }
 
@@ -336,9 +419,9 @@ impl Image {
     }
 }
 
-/// The x range of the part of a triangle inside the row band
-/// `[y, y + 1]`, or `None` if it misses the band.
-fn span(t: &[[f32; 2]; 3], y: f32) -> Option<(f32, f32)> {
+/// The x range of the part of a triangle inside the band `y0..=y1`, or `None`
+/// if it misses the band.
+fn span(t: &[[f32; 2]; 3], y0: f32, y1: f32) -> Option<(f32, f32)> {
     let (mut lo, mut hi) = (f32::MAX, f32::MIN);
     let mut take = |x: f32| {
         lo = lo.min(x);
@@ -346,10 +429,10 @@ fn span(t: &[[f32; 2]; 3], y: f32) -> Option<(f32, f32)> {
     };
     for k in 0..3 {
         let (a, b) = (t[k], t[(k + 1) % 3]);
-        if a[1] >= y && a[1] <= y + 1.0 {
+        if a[1] >= y0 && a[1] <= y1 {
             take(a[0]);
         }
-        for line in [y, y + 1.0] {
+        for line in [y0, y1] {
             if (a[1] - line) * (b[1] - line) < 0.0 {
                 take(a[0] + (b[0] - a[0]) * (line - a[1]) / (b[1] - a[1]));
             }
@@ -423,10 +506,11 @@ impl Page {
         self.rows.len() / self.words.max(1)
     }
 
-    /// Lowest, then leftmost, position where `im` overlaps nothing. Rows are
-    /// first tried a few texels apart, then the rows skipped just above the
-    /// first that fits.
-    fn find(&self, im: &Image) -> Option<(u32, u32)> {
+    /// The free position for `im` that keeps the page's used extent smallest
+    /// (longer side, then area, then lowest, then leftmost), among the leftmost
+    /// free position of each row. Rows are tried a few texels apart, then the
+    /// rows around the best refined.
+    fn find(&self, im: &Image) -> Option<(u32, u32, Key)> {
         if im.w > self.width {
             return None;
         }
@@ -434,24 +518,38 @@ impl Page {
             Some(h) => h.checked_sub(im.h)?,
             None => self.used_h,
         };
+        let key = |x: u32, y: u32| {
+            let (w, h) = (self.used_w.max(x + im.w), self.used_h.max(y + im.h));
+            (w.max(h) as u64, w as u64 * h as u64, y, x)
+        };
         let step = (im.h / 8).clamp(1, 16);
+        let mut best: Option<(u32, u32, Key)> = None;
+        let try_row = |y: u32, best: &mut Option<(u32, u32, Key)>| {
+            if let Some(x) = self.find_in_row(im, y) {
+                let k = key(x, y);
+                if best.is_none_or(|b| k < b.2) {
+                    *best = Some((x, y, k));
+                }
+            }
+        };
         let mut y = 0;
         loop {
-            if let Some(x) = self.find_in_row(im, y) {
-                let mut best = (x, y);
-                for fine in y.saturating_sub(step - 1)..y {
-                    if let Some(x) = self.find_in_row(im, fine) {
-                        best = (x, fine);
-                        break;
-                    }
-                }
-                return Some(best);
+            // Lower rows only add height: stop once the height alone passes
+            // the best longer side so far.
+            if best.is_some_and(|b| self.used_h.max(y + im.h) as u64 > b.2.0) {
+                break;
             }
+            try_row(y, &mut best);
             if y == max_y {
-                return None;
+                break;
             }
             y = (y + step).min(max_y);
         }
+        let (_, by, _) = best?;
+        for fine in by.saturating_sub(step - 1)..(by + step).min(max_y + 1) {
+            try_row(fine, &mut best);
+        }
+        best
     }
 
     fn find_in_row(&self, im: &Image, y: u32) -> Option<u32> {
@@ -548,17 +646,25 @@ mod tests {
         let charts: Vec<Chart> = (0..60)
             .map(|_| rect(0.2 + next() * 2.0, 0.2 + next() * 0.8))
             .collect();
-        let (tpu, limit, margin) = (40.0, 128, 2);
-        let atlas = pack_at(&charts, tpu, Some(limit), margin, 0);
+        let (tpu, limit) = (40.0, 128);
+        let gutter = Gutter {
+            padding: 2,
+            bilinear: true,
+        };
+        let atlas = pack_at(&charts, tpu, Some(limit), gutter, 0);
         assert!(atlas.pages > 1, "the set is sized to spill");
         assert!(atlas.width <= limit && atlas.height <= limit);
+        // Placements are cropped to the charts, so the padding around the
+        // outside may sit off the page.
+        let room = limit + 2 * gutter.padding;
         let mut pages: Vec<Page> = (0..atlas.pages)
-            .map(|_| Page::new(limit, Some(limit)))
+            .map(|_| Page::new(room, Some(room)))
             .collect();
         for (c, p) in charts.iter().zip(&atlas.placed) {
-            let im = Image::of(c, p.scale, p.turned, margin);
-            let (x, y) = (p.origin[0] as u32 - margin, p.origin[1] as u32 - margin);
-            assert!(x + im.w <= limit && y + im.h <= limit);
+            let im = Image::of(c, p.scale, p.turned, gutter);
+            let x = (p.origin[0] - im.inset + gutter.padding as f32).round() as u32;
+            let y = (p.origin[1] - im.inset + gutter.padding as f32).round() as u32;
+            assert!(x + im.w <= room && y + im.h <= room);
             let page = &mut pages[p.page as usize];
             assert!(page.collides(&im, x, y).is_none(), "images overlap");
             page.set(&im, x, y);
@@ -571,11 +677,15 @@ mod tests {
     }
 
     #[test]
-    fn unbounded_packing_is_roughly_square() {
+    fn unbounded_packing_stays_within_two_to_one() {
         let charts: Vec<Chart> = (0..40).map(|k| rect(1.0 + (k % 5) as f32, 0.5)).collect();
-        let atlas = pack_at(&charts, 20.0, None, 1, 0);
+        let gutter = Gutter {
+            padding: 1,
+            bilinear: false,
+        };
+        let atlas = pack_at(&charts, 20.0, None, gutter, 0);
         assert_eq!(atlas.pages, 1);
         let ratio = atlas.width.max(atlas.height) as f32 / atlas.width.min(atlas.height) as f32;
-        assert!(ratio < 1.5, "{} x {}", atlas.width, atlas.height);
+        assert!(ratio <= 2.0, "{} x {}", atlas.width, atlas.height);
     }
 }
