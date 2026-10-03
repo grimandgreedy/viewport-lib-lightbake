@@ -228,3 +228,46 @@ fn default_stitch_matches_a_converged_solve() {
         "default stitch is {error} from the converged solve, more than 1% of the {correction} correction"
     );
 }
+
+#[test]
+fn results_do_not_depend_on_the_thread_count() {
+    // Stitch, denoise and dilate split their work into fixed blocks, so one
+    // thread and many must give bit-identical atlases.
+    use viewport_lib_lightbake::denoise::{DenoiseParams, denoise, dilate};
+    let mesh = fixture::torus(1.9, 0.7, 48, 16);
+    let un = fixture::unwrap_mesh(&mesh, 256);
+    let gbuf = fixture::rasterise(
+        &BakeGeometry {
+            positions: &un.positions,
+            normals: &un.normals,
+            uv1: &un.uv1,
+            indices: &un.indices,
+            model: fixture::IDENTITY,
+        },
+        un.width,
+        un.height,
+    );
+    let raw = fixture::to_rgba4(&fixture::synthetic_gi(&gbuf, 3).irradiance);
+    let geom = StitchGeometry {
+        positions: &un.positions,
+        uv1: &un.uv1,
+        indices: &un.indices,
+    };
+    let run = |threads: usize| {
+        viewport_lib_lightbake::set_threads(threads);
+        let d = denoise(
+            &raw,
+            &gbuf.world_pos,
+            &gbuf.world_normal,
+            un.width,
+            un.height,
+            &DenoiseParams::default(),
+        );
+        let s = stitch(&d, un.width, un.height, &geom, &StitchParams::default());
+        dilate(&s, un.width, un.height, 6)
+    };
+    let one = run(1);
+    let many = run(0);
+    viewport_lib_lightbake::set_threads(0);
+    assert!(one == many, "results changed with the thread count");
+}

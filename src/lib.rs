@@ -35,11 +35,13 @@
 pub mod denoise;
 pub mod encode;
 pub mod pack;
+mod par;
 pub mod scene;
 pub mod stitch;
 mod unwrap;
 
 pub use encode::Encoding;
+pub use par::{set_threads, threads};
 pub use pack::{SceneAtlasItem, SceneAtlasLayout, ScenePlacement, pack_scene_atlas};
 pub use scene::{
     BakeControl, BakeGeometry, BakeProgress, BakeStage, BakedObject, GiBake, PreparedObject,

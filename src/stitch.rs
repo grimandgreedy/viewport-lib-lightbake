@@ -161,7 +161,11 @@ pub fn stitch_with_stats(
     //    locations (the two sides of a cut).
     let mut rows: Vec<SeamRow> = Vec::new();
     let sw = params.seam_weight.max(0.0); // per-sample seam weight
-    for pairs in edges.values() {
+    // Visit edges in key order: hash-map order varies from run to run, and the
+    // row order sets the order the seam terms are summed in.
+    let mut edges: Vec<_> = edges.into_iter().collect();
+    edges.sort_unstable_by_key(|(k, _)| *k);
+    for (_, pairs) in &edges {
         // Distinct UV pairs (dedupe near-identical ones from the two triangles
         // sharing an in-chart edge).
         let mut distinct: Vec<([f32; 2], [f32; 2])> = Vec::new();
@@ -342,10 +346,11 @@ struct Operator<'a> {
 }
 
 impl Operator<'_> {
-    /// `out = M v`. `rv` is scratch, one entry per seam row.
-    fn apply(&self, v: &[[f32; 3]], out: &mut [[f32; 3]], rv: &mut [[f32; 3]]) {
-        // lambda v + mu L v, where (L v)_i = sum over neighbours of v_i - v_j.
-        for i in 0..v.len() {
+    /// The local part of `M v` for unknowns `first..first + out.len()`:
+    /// `lambda v + mu L v`, where `(L v)_i` sums `v_i - v_j` over neighbours.
+    fn apply_local(&self, v: &[[f32; 3]], first: usize, out: &mut [[f32; 3]]) {
+        for (k, o) in out.iter_mut().enumerate() {
+            let i = first + k;
             let ns = &self.nb[self.nb_start[i] as usize..self.nb_start[i + 1] as usize];
             let mut sum = [0.0f32; 3];
             for &j in ns {
@@ -356,10 +361,13 @@ impl Operator<'_> {
             }
             let s = self.lambda + self.mu * ns.len() as f32;
             for c in 0..3 {
-                out[i][c] = s * v[i][c] - self.mu * sum[c];
+                o[c] = s * v[i][c] - self.mu * sum[c];
             }
         }
-        // + R^T (R v).
+    }
+
+    /// `rv = R v`, one entry per seam row.
+    fn apply_rows(&self, v: &[[f32; 3]], rv: &mut [[f32; 3]]) {
         for (k, r) in rv.iter_mut().enumerate() {
             let mut d = [0.0f32; 3];
             for e in self.row_start[k] as usize..self.row_start[k + 1] as usize {
@@ -370,6 +378,10 @@ impl Operator<'_> {
             }
             *r = d;
         }
+    }
+
+    /// `out += R^T rv`.
+    fn add_rows_transposed(&self, rv: &[[f32; 3]], out: &mut [[f32; 3]]) {
         for (k, r) in rv.iter().enumerate() {
             for e in self.row_start[k] as usize..self.row_start[k + 1] as usize {
                 let o = &mut out[self.row_var[e] as usize];
@@ -387,36 +399,59 @@ struct Solve {
     residual: [f32; 3],
 }
 
+/// Per-unknown CG state updated together each iteration.
+#[derive(Clone, Copy, Default)]
+struct State {
+    d: [f32; 3],
+    r: [f32; 3],
+    z: [f32; 3],
+}
+
+/// Unknowns per parallel block.
+const BLOCK: usize = 32768;
+
 /// Solve `M d = b` from `d = 0` with Jacobi-preconditioned conjugate gradient,
 /// all three channels in lockstep: one operator pass per iteration serves every
 /// channel, and a channel stops updating once its residual norm has fallen to
-/// `params.tolerance` of its starting value (or to an absolute floor).
+/// `params.tolerance` of its starting value (or to an absolute floor). The
+/// per-unknown work runs in parallel blocks; the seam rows are few and run on
+/// one thread.
 fn conjugate_gradient(
     op: &Operator,
     inv_diag: &[f32],
     b: &[[f32; 3]],
     params: &StitchParams,
 ) -> Solve {
+    use crate::par::{for_blocks, map_blocks};
     let nv = b.len();
     let nrows = op.row_start.len() - 1;
-    let mut d = vec![[0.0f32; 3]; nv];
-    let mut r = b.to_vec();
-    let mut z: Vec<[f32; 3]> = (0..nv)
-        .map(|i| {
-            [
-                r[i][0] * inv_diag[i],
-                r[i][1] * inv_diag[i],
-                r[i][2] * inv_diag[i],
-            ]
+    let mut st: Vec<State> = (0..nv)
+        .map(|i| State {
+            d: [0.0; 3],
+            r: b[i],
+            z: [
+                b[i][0] * inv_diag[i],
+                b[i][1] * inv_diag[i],
+                b[i][2] * inv_diag[i],
+            ],
         })
         .collect();
-    let mut p = z.clone();
+    let mut p: Vec<[f32; 3]> = st.iter().map(|s| s.z).collect();
     let mut ap = vec![[0.0f32; 3]; nv];
     let mut rv = vec![[0.0f32; 3]; nrows];
 
-    let rr0 = dot3(&r, &r);
-    let mut rz = dot3(&r, &z);
-    let tol2 = params.tolerance.max(0.0) * params.tolerance.max(0.0);
+    let sum = |parts: Vec<[f64; 3]>| {
+        let mut t = [0.0f64; 3];
+        for q in parts {
+            for c in 0..3 {
+                t[c] += q[c];
+            }
+        }
+        t
+    };
+    let rr0 = dot3(st.iter().map(|s| (s.r, s.r)));
+    let mut rz = dot3(st.iter().map(|s| (s.r, s.z)));
+    let tol2 = f64::from(params.tolerance.max(0.0)).powi(2);
     let mut active = [true; 3];
     let mut iterations = [0u32; 3];
     let mut rr = rr0;
@@ -429,66 +464,96 @@ fn conjugate_gradient(
         if !active.iter().any(|&a| a) {
             break;
         }
-        op.apply(&p, &mut ap, &mut rv);
-        let pap = dot3(&p, &ap);
+        // ap = M p, and p.ap. The seam part of p.ap is |R p|^2.
+        let p_ref = &p;
+        let parts = map_blocks(&mut ap, BLOCK, |first, out| {
+            op.apply_local(p_ref, first, out);
+            dot3((0..out.len()).map(|k| (p_ref[first + k], out[k])))
+        });
+        let mut pap = sum(parts);
+        op.apply_rows(&p, &mut rv);
+        op.add_rows_transposed(&rv, &mut ap);
+        let rp = dot3(rv.iter().map(|r| (*r, *r)));
         let mut alpha = [0.0f32; 3];
         for c in 0..3 {
+            pap[c] += rp[c];
             if active[c] && pap[c].abs() <= 1e-20 {
                 active[c] = false;
             }
             if active[c] {
-                alpha[c] = rz[c] / pap[c];
+                alpha[c] = (rz[c] / pap[c]) as f32;
                 iterations[c] += 1;
             }
         }
-        for i in 0..nv {
+
+        // d += alpha p, r -= alpha ap, z = r / diag; with r.r and r.z.
+        let ap_ref = &ap;
+        let parts = map_blocks(&mut st, BLOCK, |first, out| {
+            let mut acc = [[0.0f64; 3]; 2];
+            for (k, s) in out.iter_mut().enumerate() {
+                let i = first + k;
+                for c in 0..3 {
+                    s.d[c] += alpha[c] * p_ref[i][c];
+                    s.r[c] -= alpha[c] * ap_ref[i][c];
+                    s.z[c] = s.r[c] * inv_diag[i];
+                    acc[0][c] += f64::from(s.r[c]) * f64::from(s.r[c]);
+                    acc[1][c] += f64::from(s.r[c]) * f64::from(s.z[c]);
+                }
+            }
+            acc
+        });
+        let mut rz_new = [0.0f64; 3];
+        rr = [0.0; 3];
+        for q in parts {
             for c in 0..3 {
-                d[i][c] += alpha[c] * p[i][c];
-                r[i][c] -= alpha[c] * ap[i][c];
+                rr[c] += q[0][c];
+                rz_new[c] += q[1][c];
             }
         }
-        rr = dot3(&r, &r);
+        let mut beta = [0.0f32; 3];
         for c in 0..3 {
             if active[c] && (rr[c] <= 1e-14 || rr[c] <= tol2 * rr0[c]) {
                 active[c] = false;
             }
-        }
-        for i in 0..nv {
-            for c in 0..3 {
-                z[i][c] = r[i][c] * inv_diag[i];
-            }
-        }
-        let rz_new = dot3(&r, &z);
-        for c in 0..3 {
-            let beta = if active[c] { rz_new[c] / rz[c] } else { 0.0 };
-            for i in 0..nv {
-                p[i][c] = z[i][c] + beta * p[i][c];
+            if active[c] {
+                beta[c] = (rz_new[c] / rz[c]) as f32;
             }
             rz[c] = rz_new[c];
         }
+
+        // p = z + beta p.
+        let st_ref = &st;
+        for_blocks(&mut p, BLOCK, |first, out| {
+            for (k, pv) in out.iter_mut().enumerate() {
+                let z = st_ref[first + k].z;
+                for c in 0..3 {
+                    pv[c] = z[c] + beta[c] * pv[c];
+                }
+            }
+        });
     }
     let mut residual = [0.0f32; 3];
     for c in 0..3 {
         if rr0[c] > 0.0 {
-            residual[c] = (rr[c] / rr0[c]).sqrt();
+            residual[c] = (rr[c] / rr0[c]).sqrt() as f32;
         }
     }
     Solve {
-        d,
+        d: st.into_iter().map(|s| s.d).collect(),
         iterations,
         residual,
     }
 }
 
-/// Per-channel dot product, accumulated in f64.
-fn dot3(a: &[[f32; 3]], b: &[[f32; 3]]) -> [f32; 3] {
+/// Per-channel dot product of pairs, accumulated in f64.
+fn dot3(pairs: impl Iterator<Item = ([f32; 3], [f32; 3])>) -> [f64; 3] {
     let mut s = [0.0f64; 3];
-    for (x, y) in a.iter().zip(b) {
+    for (x, y) in pairs {
         for c in 0..3 {
             s[c] += f64::from(x[c]) * f64::from(y[c]);
         }
     }
-    [s[0] as f32, s[1] as f32, s[2] as f32]
+    s
 }
 
 /// Assign a canonical id per output vertex by welding coincident positions.

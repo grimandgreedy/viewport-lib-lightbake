@@ -71,19 +71,27 @@ pub fn denoise(
     // B3-spline a-trous kernel (5 taps per axis).
     const K: [f32; 5] = [1.0 / 16.0, 4.0 / 16.0, 6.0 / 16.0, 4.0 / 16.0, 1.0 / 16.0];
 
+    // Guides, normalised once rather than per tap.
+    let normals: Vec<[f32; 3]> = world_normal.iter().map(|v| normalize3(xyz(*v))).collect();
+    let positions: Vec<[f32; 3]> = world_pos.iter().map(|v| xyz(*v)).collect();
+
     let mut src = radiance.to_vec();
     let mut dst = src.clone();
+    let row = width as usize;
     for pass in 0..params.iterations {
         let step = 1i32 << pass;
-        for y in 0..h {
-            for x in 0..w {
-                let ci = (y * w + x) as usize;
-                if src[ci][3] <= 0.5 {
-                    dst[ci] = src[ci];
+        let src_ref = &src;
+        // Rows are independent within a pass; filter blocks of rows in parallel.
+        crate::par::for_blocks(&mut dst, row * 16, |first, out| {
+            for (k, d) in out.iter_mut().enumerate() {
+                let ci = first + k;
+                let (x, y) = ((ci % row) as i32, (ci / row) as i32);
+                if src_ref[ci][3] <= 0.5 {
+                    *d = src_ref[ci];
                     continue;
                 }
-                let cn = normalize3(xyz(world_normal[ci]));
-                let cp = xyz(world_pos[ci]);
+                let cn = normals[ci];
+                let cp = positions[ci];
                 let mut acc = [0.0f32; 3];
                 let mut wsum = 0.0f32;
                 for (ky, dk) in K.iter().enumerate() {
@@ -97,28 +105,28 @@ pub fn denoise(
                             continue;
                         }
                         let si = (sy * w + sx) as usize;
-                        if src[si][3] <= 0.5 {
+                        let s = src_ref[si];
+                        if s[3] <= 0.5 {
                             continue;
                         }
-                        let nn = normalize3(xyz(world_normal[si]));
-                        let ndot = dot3(cn, nn).max(0.0);
+                        let ndot = dot3(cn, normals[si]).max(0.0);
                         let nw = ndot.powf(params.normal_sigma);
-                        let dp = sub3(xyz(world_pos[si]), cp);
+                        let dp = sub3(positions[si], cp);
                         let pw = (-dot3(dp, dp) / depth_denom).exp();
                         let weight = dk * dj * nw * pw;
-                        acc[0] += src[si][0] * weight;
-                        acc[1] += src[si][1] * weight;
-                        acc[2] += src[si][2] * weight;
+                        acc[0] += s[0] * weight;
+                        acc[1] += s[1] * weight;
+                        acc[2] += s[2] * weight;
                         wsum += weight;
                     }
                 }
-                if wsum > 0.0 {
-                    dst[ci] = [acc[0] / wsum, acc[1] / wsum, acc[2] / wsum, src[ci][3]];
+                *d = if wsum > 0.0 {
+                    [acc[0] / wsum, acc[1] / wsum, acc[2] / wsum, src_ref[ci][3]]
                 } else {
-                    dst[ci] = src[ci];
-                }
+                    src_ref[ci]
+                };
             }
-        }
+        });
         std::mem::swap(&mut src, &mut dst);
     }
     src
@@ -137,15 +145,19 @@ pub fn dilate(radiance: &[[f32; 4]], width: u32, height: u32, iterations: u32) -
     }
     let w = width as i32;
     let h = height as i32;
+    let row = width as usize;
     let mut cur = radiance.to_vec();
+    let mut next = cur.clone();
     for _ in 0..iterations {
-        let mut next = cur.clone();
-        for y in 0..h {
-            for x in 0..w {
-                let ci = (y * w + x) as usize;
-                if cur[ci][3] > 0.5 {
+        let cur_ref = &cur;
+        crate::par::for_blocks(&mut next, row * 32, |first, out| {
+            for (k, d) in out.iter_mut().enumerate() {
+                let ci = first + k;
+                *d = cur_ref[ci];
+                if cur_ref[ci][3] > 0.5 {
                     continue;
                 }
+                let (x, y) = ((ci % row) as i32, (ci / row) as i32);
                 let mut acc = [0.0f32; 3];
                 let mut count = 0.0f32;
                 for dy in -1..=1 {
@@ -158,20 +170,20 @@ pub fn dilate(radiance: &[[f32; 4]], width: u32, height: u32, iterations: u32) -
                             continue;
                         }
                         let si = (sy * w + sx) as usize;
-                        if cur[si][3] > 0.5 {
-                            acc[0] += cur[si][0];
-                            acc[1] += cur[si][1];
-                            acc[2] += cur[si][2];
+                        if cur_ref[si][3] > 0.5 {
+                            acc[0] += cur_ref[si][0];
+                            acc[1] += cur_ref[si][1];
+                            acc[2] += cur_ref[si][2];
                             count += 1.0;
                         }
                     }
                 }
                 if count > 0.0 {
-                    next[ci] = [acc[0] / count, acc[1] / count, acc[2] / count, 1.0];
+                    *d = [acc[0] / count, acc[1] / count, acc[2] / count, 1.0];
                 }
             }
-        }
-        cur = next;
+        });
+        std::mem::swap(&mut cur, &mut next);
     }
     cur
 }

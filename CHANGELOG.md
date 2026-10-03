@@ -22,6 +22,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   viewport-lib showcase's, with no GPU. `cargo bench --features gpu-bench
   --bench showcase` replays the showcase's bake on a real device and splits its
   wall time into GPU passes and each CPU stage.
+- `set_threads` / `threads`: cap the threads the CPU stages use (`0`, the
+  default, uses every core; `1` keeps everything on the calling thread).
 
 ### Changed
 - `stitch` is about 4x faster. The solve stops once each channel's residual has
@@ -30,6 +32,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   pass. Results stay within 0.25% of the fully converged solve; set `tolerance`
   to `0.0` for the old behaviour. `StitchParams` gained a field, so struct
   literals need `..Default::default()`.
+- `denoise`, `dilate` and `stitch` run in parallel across all cores by default
+  (see `set_threads`), using scoped `std` threads. Work is split into fixed
+  blocks, so results are bit-identical for any thread count. In the
+  viewport-lib showcase bake this cuts CPU cleanup from 1.5 s to 0.35 s.
+
+### Fixed
+- `stitch` results no longer vary slightly from run to run: seam edges were
+  visited in hash-map order, which changed the order the seam terms were
+  summed in.
 
 ## [0.1.0] - 2026-08-10
 

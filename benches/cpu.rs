@@ -12,7 +12,7 @@
 //!
 //! Run:
 //!   cargo bench --bench cpu
-//!   cargo bench --bench cpu -- --res 1024 --repeat 1
+//!   cargo bench --bench cpu -- --res 1024 --repeat 1 --threads 1
 //!
 //! For a profile, build it with `cargo bench --bench cpu --no-run` and record the
 //! printed executable with `samply record <exe> --res 512 --repeat 1`; the bench
@@ -32,18 +32,21 @@ use viewport_lib_lightbake::{BakeGeometry, PreparedObject, SceneBakeOptions, bak
 struct Args {
     res: u32,
     repeat: usize,
+    threads: usize,
 }
 
 fn args() -> Args {
     let mut a = Args {
         res: 512,
         repeat: 3,
+        threads: 0,
     };
     let mut it = std::env::args().skip(1);
     while let Some(k) = it.next() {
         match k.as_str() {
             "--res" => a.res = it.next().and_then(|v| v.parse().ok()).expect("--res N"),
             "--repeat" => a.repeat = it.next().and_then(|v| v.parse().ok()).expect("--repeat N"),
+            "--threads" => a.threads = it.next().and_then(|v| v.parse().ok()).expect("--threads N"),
             // `cargo bench` passes `--bench`; ignore it and anything else.
             _ => {}
         }
@@ -82,9 +85,12 @@ struct Row {
 
 fn main() {
     let args = args();
+    viewport_lib_lightbake::set_threads(args.threads);
     println!(
-        "lightbake cpu bench: unwrap resolution {}, fastest of {} run(s)\n",
-        args.res, args.repeat
+        "lightbake cpu bench: unwrap resolution {}, {} thread(s), fastest of {} run(s)\n",
+        args.res,
+        viewport_lib_lightbake::threads(),
+        args.repeat
     );
 
     let objects = fixture::scene_objects();

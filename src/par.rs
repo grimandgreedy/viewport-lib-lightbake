@@ -1,0 +1,70 @@
+//! Thread control for the CPU stages, and the data-parallel helpers they use
+//! (scoped `std` threads).
+//!
+//! Work is cut into fixed-size blocks that do not depend on the thread count,
+//! and per-block results come back in block order, so floating-point sums
+//! combined from them are identical however many threads ran.
+
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static MAX_THREADS: AtomicUsize = AtomicUsize::new(0);
+
+/// Cap the threads the CPU stages use. `0` (the default) uses every core the
+/// machine reports; `1` runs everything on the calling thread. Results do not
+/// depend on this setting: work is split the same way however many threads
+/// run it.
+pub fn set_threads(n: usize) {
+    MAX_THREADS.store(n, Ordering::Relaxed);
+}
+
+/// Threads the CPU stages will use, after [`set_threads`].
+pub fn threads() -> usize {
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    match MAX_THREADS.load(Ordering::Relaxed) {
+        0 => cores,
+        n => n.min(cores),
+    }
+}
+
+/// Run `f(first_index, block)` over `out` in blocks of `block` elements, spread
+/// across threads, and return each block's result in block order. Blocks are
+/// handed out one at a time, so uneven work balances.
+pub(crate) fn map_blocks<T: Send, R: Send>(
+    out: &mut [T],
+    block: usize,
+    f: impl Fn(usize, &mut [T]) -> R + Sync,
+) -> Vec<R> {
+    let block = block.max(1);
+    let count = out.len().div_ceil(block);
+    let workers = threads().min(count);
+    if workers <= 1 {
+        return out
+            .chunks_mut(block)
+            .enumerate()
+            .map(|(k, c)| f(k * block, c))
+            .collect();
+    }
+    let queue = Mutex::new(out.chunks_mut(block).enumerate());
+    let results: Vec<Mutex<Option<R>>> = (0..count).map(|_| Mutex::new(None)).collect();
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            s.spawn(|| {
+                loop {
+                    let next = queue.lock().unwrap().next();
+                    let Some((k, c)) = next else { break };
+                    *results[k].lock().unwrap() = Some(f(k * block, c));
+                }
+            });
+        }
+    });
+    results
+        .into_iter()
+        .map(|r| r.into_inner().unwrap().expect("every block ran"))
+        .collect()
+}
+
+/// [`map_blocks`] without a result.
+pub(crate) fn for_blocks<T: Send>(out: &mut [T], block: usize, f: impl Fn(usize, &mut [T]) + Sync) {
+    map_blocks(out, block, f);
+}
