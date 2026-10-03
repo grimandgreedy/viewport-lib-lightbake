@@ -237,6 +237,194 @@ pub(super) fn plane_basis(n: [f32; 3]) -> ([f32; 3], [f32; 3]) {
     (t, cross(n, t))
 }
 
+/// Area-weighted unit normal of a set of faces.
+pub(super) fn area_normal(topo: &Topology, faces: &[u32]) -> [f32; 3] {
+    let mut n = [0.0f32; 3];
+    for &f in faces {
+        let (m, a) = (topo.face_normal[f as usize], topo.face_area[f as usize]);
+        for c in 0..3 {
+            n[c] += m[c] * a;
+        }
+    }
+    normalise(n)
+}
+
+/// Scratch membership marks for sets of faces, reused so testing whether a
+/// face is in a set costs no allocation.
+pub(super) struct FaceSets {
+    mark: Vec<u32>,
+    stamp: u32,
+}
+
+impl FaceSets {
+    pub fn new(faces: usize) -> Self {
+        FaceSets {
+            mark: vec![0; faces],
+            stamp: 0,
+        }
+    }
+
+    /// Mark `faces` as a new set and return its stamp.
+    pub fn mark(&mut self, faces: &[u32]) -> u32 {
+        self.stamp += 1;
+        for &f in faces {
+            self.mark[f as usize] = self.stamp;
+        }
+        self.stamp
+    }
+
+    pub fn contains(&self, face: usize, stamp: u32) -> bool {
+        self.mark[face] == stamp
+    }
+
+    /// Boundary edges of `faces` (half-edges with no face of the set across)
+    /// as segments between the 2D points `at(half_edge)` gives for each corner.
+    pub fn boundary(
+        &mut self,
+        topo: &Topology,
+        indices: &[u32],
+        faces: &[u32],
+        at: impl Fn(usize) -> [f64; 2],
+    ) -> Vec<Segment> {
+        let stamp = self.mark(faces);
+        let mut out = Vec::new();
+        for &f in faces {
+            for he in f as usize * 3..f as usize * 3 + 3 {
+                let o = topo.opposite[he];
+                if o != NONE && self.contains(o as usize / 3, stamp) {
+                    continue;
+                }
+                let next = he - he % 3 + (he + 1) % 3;
+                out.push(Segment {
+                    a: at(he),
+                    b: at(next),
+                    ends: [
+                        topo.weld[indices[he] as usize],
+                        topo.weld[indices[next] as usize],
+                    ],
+                });
+            }
+        }
+        out
+    }
+
+    /// Breadth-first order of the faces of `set` reachable from `from` across
+    /// shared edges.
+    pub fn flood(&mut self, topo: &Topology, set: &[u32], from: &[u32]) -> Vec<u32> {
+        let stamp = self.mark(set);
+        self.stamp += 1;
+        let seen = self.stamp;
+        let mut order = Vec::new();
+        let mut queue = std::collections::VecDeque::new();
+        for &f in from {
+            self.mark[f as usize] = seen;
+            queue.push_back(f);
+        }
+        while let Some(f) = queue.pop_front() {
+            order.push(f);
+            for he in f as usize * 3..f as usize * 3 + 3 {
+                let o = topo.opposite[he];
+                if o != NONE && self.mark[o as usize / 3] == stamp {
+                    self.mark[o as usize / 3] = seen;
+                    queue.push_back(o / 3);
+                }
+            }
+        }
+        order
+    }
+
+    /// Split a face set in two by growing from two far-apart faces at once.
+    /// Both halves are non-empty when the set has two faces or more.
+    pub fn bisect(&mut self, topo: &Topology, faces: &[u32]) -> (Vec<u32>, Vec<u32>) {
+        let a = *self.flood(topo, faces, &faces[..1]).last().unwrap();
+        let b = *self.flood(topo, faces, &[a]).last().unwrap();
+        let stamp = self.mark(faces);
+        let (near, far) = (stamp + 1, stamp + 2);
+        self.stamp += 2;
+        let mut queue = std::collections::VecDeque::from([(a, near), (b, far)]);
+        self.mark[a as usize] = near;
+        self.mark[b as usize] = far;
+        while let Some((f, side)) = queue.pop_front() {
+            for he in f as usize * 3..f as usize * 3 + 3 {
+                let o = topo.opposite[he];
+                if o != NONE && self.mark[o as usize / 3] == stamp {
+                    self.mark[o as usize / 3] = side;
+                    queue.push_back((o / 3, side));
+                }
+            }
+        }
+        let (mut first, mut second): (Vec<u32>, Vec<u32>) =
+            faces.iter().partition(|&&f| self.mark[f as usize] != far);
+        if second.is_empty() {
+            second.push(first.pop().unwrap());
+        }
+        (first, second)
+    }
+}
+
+/// A 2D edge, with the welded vertices at its ends.
+pub(super) struct Segment {
+    pub a: [f64; 2],
+    pub b: [f64; 2],
+    /// Segments sharing an end vertex never count as crossing.
+    pub ends: [u32; 2],
+}
+
+/// Whether any two segments that share no end vertex properly cross, found
+/// through a uniform grid over their bounds.
+pub(super) fn segments_cross(segs: &[Segment]) -> bool {
+    if segs.len() < 2 {
+        return false;
+    }
+    let mut lo = [f64::MAX; 2];
+    let mut hi = [f64::MIN; 2];
+    for s in segs {
+        for p in [s.a, s.b] {
+            for c in 0..2 {
+                lo[c] = lo[c].min(p[c]);
+                hi[c] = hi[c].max(p[c]);
+            }
+        }
+    }
+    let size = [(hi[0] - lo[0]).max(1e-30), (hi[1] - lo[1]).max(1e-30)];
+    let side = (segs.len() as f64).sqrt().ceil().max(1.0) as usize;
+    let cell = |v: f64, c: usize| (((v - lo[c]) / size[c] * side as f64) as usize).min(side - 1);
+    let mut grid: Vec<Vec<u32>> = vec![Vec::new(); side * side];
+    for (i, s) in segs.iter().enumerate() {
+        let (x0, x1) = (cell(s.a[0].min(s.b[0]), 0), cell(s.a[0].max(s.b[0]), 0));
+        let (y0, y1) = (cell(s.a[1].min(s.b[1]), 1), cell(s.a[1].max(s.b[1]), 1));
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                grid[y * side + x].push(i as u32);
+            }
+        }
+    }
+    let scale = size[0].max(size[1]);
+    let eps = scale * scale * 1e-12;
+    for list in &grid {
+        for (k, &i) in list.iter().enumerate() {
+            for &j in &list[k + 1..] {
+                let (s, t) = (&segs[i as usize], &segs[j as usize]);
+                if s.ends.iter().any(|e| t.ends.contains(e)) {
+                    continue;
+                }
+                if cross_properly(s.a, s.b, t.a, t.b, eps) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn cross_properly(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2], eps: f64) -> bool {
+    let orient = |p: [f64; 2], q: [f64; 2], r: [f64; 2]| {
+        (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
+    };
+    let opposite = |x: f64, y: f64| (x > eps && y < -eps) || (x < -eps && y > eps);
+    opposite(orient(a, b, c), orient(a, b, d)) && opposite(orient(c, d, a), orient(c, d, b))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

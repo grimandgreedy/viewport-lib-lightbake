@@ -231,12 +231,19 @@ fn native(input: &UnwrapInput, opts: &UnwrapOptions) -> Result<UnwrapResult, Unw
         opts.max_chart_cost,
         input.normals.is_some(),
     );
-    let mut charts: Vec<param::Chart> = groups
-        .into_iter()
-        .map(|faces| param::Chart::new(faces, &topo, indices))
-        .collect();
-    for c in &mut charts {
-        param::project(c, positions, &topo);
+    let mut sets = mesh::FaceSets::new(indices.len() / 3);
+    let mut stats = param::Stats::default();
+    let mut charts = Vec::with_capacity(groups.len());
+    for faces in groups {
+        param::flatten(
+            faces,
+            positions,
+            indices,
+            &topo,
+            &mut sets,
+            &mut charts,
+            &mut stats,
+        );
     }
     let area: f32 = charts
         .iter()

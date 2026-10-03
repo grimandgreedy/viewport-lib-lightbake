@@ -10,7 +10,9 @@
 //! projected flat. Small or enclosed charts are then merged into neighbours,
 //! and any chart whose projected boundary crosses itself is split in two.
 
-use super::mesh::{NONE, Topology, dot, len, normalise, plane_basis, sub};
+use super::mesh::{
+    FaceSets, NONE, Topology, area_normal, dot, len, normalise, plane_basis, segments_cross, sub,
+};
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BinaryHeap, HashSet};
 
@@ -112,9 +114,7 @@ struct Segmenter<'a> {
     seed_cursor: usize,
     face_chart: Vec<u32>,
     charts: Vec<Option<Chart>>,
-    /// Scratch set membership: a face is in the set when its mark equals `stamp`.
-    mark: Vec<u32>,
-    stamp: u32,
+    sets: FaceSets,
 }
 
 impl<'a> Segmenter<'a> {
@@ -177,8 +177,7 @@ impl<'a> Segmenter<'a> {
             seed_cursor: 0,
             face_chart: vec![NONE; faces],
             charts: Vec::new(),
-            mark: vec![0; faces],
-            stamp: 0,
+            sets: FaceSets::new(faces),
         }
     }
 
@@ -609,20 +608,15 @@ impl<'a> Segmenter<'a> {
         true
     }
 
-    fn mark_set(&mut self, faces: &[u32]) -> u32 {
-        self.stamp += 1;
-        for &f in faces {
-            self.mark[f as usize] = self.stamp;
-        }
-        self.stamp
-    }
-
     fn boundary_length(&mut self, faces: &[u32]) -> f32 {
-        let stamp = self.mark_set(faces);
+        let stamp = self.sets.mark(faces);
         let mut total = 0.0;
         for &f in faces {
             for he in f as usize * 3..f as usize * 3 + 3 {
-                if self.across(he).is_none_or(|g| self.mark[g] != stamp) {
+                if self
+                    .across(he)
+                    .is_none_or(|g| !self.sets.contains(g, stamp))
+                {
                     total += self.edge_length(he);
                 }
             }
@@ -633,24 +627,12 @@ impl<'a> Segmenter<'a> {
     /// Whether the boundary of `faces`, projected onto the plane normal to
     /// `normal`, crosses itself.
     fn boundary_crosses(&mut self, faces: &[u32], normal: [f32; 3]) -> bool {
-        let stamp = self.mark_set(faces);
         let (t, b) = plane_basis(normal);
-        let mut segments = Vec::new();
-        for &f in faces {
-            for he in f as usize * 3..f as usize * 3 + 3 {
-                if self.across(he).is_some_and(|g| self.mark[g] == stamp) {
-                    continue;
-                }
-                let next = he - he % 3 + (he + 1) % 3;
-                let (va, vb) = (self.indices[he] as usize, self.indices[next] as usize);
-                let (pa, pb) = (self.positions[va], self.positions[vb]);
-                segments.push(Segment {
-                    a: [dot(pa, t) as f64, dot(pa, b) as f64],
-                    b: [dot(pb, t) as f64, dot(pb, b) as f64],
-                    ends: [self.topo.weld[va], self.topo.weld[vb]],
-                });
-            }
-        }
+        let (positions, indices) = (self.positions, self.indices);
+        let segments = self.sets.boundary(self.topo, indices, faces, |he| {
+            let p = positions[indices[he] as usize];
+            [dot(p, t) as f64, dot(p, b) as f64]
+        });
         segments_cross(&segments)
     }
 
@@ -673,150 +655,12 @@ impl<'a> Segmenter<'a> {
             out.push(faces);
             return;
         }
-        let (a, b) = self.bisect(&faces);
+        let (a, b) = self.sets.bisect(self.topo, &faces);
         for half in [a, b] {
-            let n = self.area_normal(&half);
+            let n = area_normal(self.topo, &half);
             self.split_until_valid(half, n, out);
         }
     }
-
-    fn area_normal(&self, faces: &[u32]) -> [f32; 3] {
-        let mut n = [0.0; 3];
-        for &f in faces {
-            n = add3(
-                n,
-                scale3(
-                    self.topo.face_normal[f as usize],
-                    self.topo.face_area[f as usize],
-                ),
-            );
-        }
-        normalise(n)
-    }
-
-    /// Split a connected face set in two by growing from two far-apart faces
-    /// at once.
-    fn bisect(&mut self, faces: &[u32]) -> (Vec<u32>, Vec<u32>) {
-        let far = |s: &mut Self, from: u32| *s.flood(faces, &[from]).last().unwrap();
-        let a = far(self, faces[0]);
-        let b = far(self, a);
-        let stamp = self.mark_set(faces);
-        let side_stamp = stamp + 1;
-        let other_stamp = stamp + 2;
-        self.stamp += 2;
-        let mut queue = std::collections::VecDeque::from([(a, side_stamp), (b, other_stamp)]);
-        self.mark[a as usize] = side_stamp;
-        self.mark[b as usize] = other_stamp;
-        while let Some((f, side)) = queue.pop_front() {
-            for he in f as usize * 3..f as usize * 3 + 3 {
-                if let Some(g) = self.across(he) {
-                    if self.mark[g] == stamp {
-                        self.mark[g] = side;
-                        queue.push_back((g as u32, side));
-                    }
-                }
-            }
-        }
-        let (mut first, mut second) = (Vec::new(), Vec::new());
-        for &f in faces {
-            if self.mark[f as usize] == other_stamp {
-                second.push(f);
-            } else {
-                first.push(f);
-            }
-        }
-        if second.is_empty() {
-            second.push(first.pop().unwrap());
-        }
-        (first, second)
-    }
-
-    /// Breadth-first order of the faces of `set` reachable from `from`.
-    fn flood(&mut self, set: &[u32], from: &[u32]) -> Vec<u32> {
-        let stamp = self.mark_set(set);
-        self.stamp += 1;
-        let seen = self.stamp;
-        let mut order = Vec::new();
-        let mut queue = std::collections::VecDeque::new();
-        for &f in from {
-            self.mark[f as usize] = seen;
-            queue.push_back(f);
-        }
-        while let Some(f) = queue.pop_front() {
-            order.push(f);
-            for he in f as usize * 3..f as usize * 3 + 3 {
-                if let Some(g) = self.across(he) {
-                    if self.mark[g] == stamp {
-                        self.mark[g] = seen;
-                        queue.push_back(g as u32);
-                    }
-                }
-            }
-        }
-        order
-    }
-}
-
-struct Segment {
-    a: [f64; 2],
-    b: [f64; 2],
-    /// Welded end points: segments sharing one never count as crossing.
-    ends: [u32; 2],
-}
-
-/// Whether any two segments that share no end point properly cross, found
-/// through a uniform grid over their bounds.
-fn segments_cross(segs: &[Segment]) -> bool {
-    if segs.len() < 2 {
-        return false;
-    }
-    let mut lo = [f64::MAX; 2];
-    let mut hi = [f64::MIN; 2];
-    for s in segs {
-        for p in [s.a, s.b] {
-            for c in 0..2 {
-                lo[c] = lo[c].min(p[c]);
-                hi[c] = hi[c].max(p[c]);
-            }
-        }
-    }
-    let size = [(hi[0] - lo[0]).max(1e-30), (hi[1] - lo[1]).max(1e-30)];
-    let side = (segs.len() as f64).sqrt().ceil().max(1.0) as usize;
-    let cell = |v: f64, c: usize| (((v - lo[c]) / size[c] * side as f64) as usize).min(side - 1);
-    let mut grid: Vec<Vec<u32>> = vec![Vec::new(); side * side];
-    for (i, s) in segs.iter().enumerate() {
-        let (x0, x1) = (cell(s.a[0].min(s.b[0]), 0), cell(s.a[0].max(s.b[0]), 0));
-        let (y0, y1) = (cell(s.a[1].min(s.b[1]), 1), cell(s.a[1].max(s.b[1]), 1));
-        for y in y0..=y1 {
-            for x in x0..=x1 {
-                grid[y * side + x].push(i as u32);
-            }
-        }
-    }
-    let scale = size[0].max(size[1]);
-    let eps = scale * scale * 1e-12;
-    for list in &grid {
-        for (k, &i) in list.iter().enumerate() {
-            for &j in &list[k + 1..] {
-                let (s, t) = (&segs[i as usize], &segs[j as usize]);
-                if s.ends.iter().any(|e| t.ends.contains(e)) {
-                    continue;
-                }
-                if cross_properly(s.a, s.b, t.a, t.b, eps) {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
-
-fn cross_properly(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2], eps: f64) -> bool {
-    let orient = |p: [f64; 2], q: [f64; 2], r: [f64; 2]| {
-        (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
-    };
-    let opposite = |x: f64, y: f64| (x > eps && y < -eps) || (x < -eps && y > eps);
-    opposite(orient(a, b, c), orient(a, b, d)) && opposite(orient(c, d, a), orient(c, d, b))
 }
 
 fn add3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
@@ -882,9 +726,9 @@ mod tests {
                 seen[f as usize] += 1;
             }
             let mut s = Segmenter::new(p, idx, &topo, false);
-            let reached = s.flood(chart, &chart[..1]);
+            let reached = s.sets.flood(&topo, chart, &chart[..1]);
             assert_eq!(reached.len(), chart.len(), "chart is not connected");
-            let normal = s.area_normal(chart);
+            let normal = area_normal(&topo, chart);
             assert!(
                 chart
                     .iter()
