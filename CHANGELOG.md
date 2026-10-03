@@ -34,7 +34,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   literals need `..Default::default()`.
 - `denoise`, `dilate` and `stitch` run in parallel across all cores by default
   (see `set_threads`), using scoped `std` threads. Work is split into fixed
-  blocks, so results are bit-identical for any thread count. In the
+  blocks, so results are bit-identical for any thread count. On wasm without
+  thread support they always run on the calling thread. In the
   viewport-lib showcase bake this cuts CPU cleanup from 1.5 s to 0.35 s.
 
 ### Fixed

@@ -18,8 +18,12 @@ pub fn set_threads(n: usize) {
     MAX_THREADS.store(n, Ordering::Relaxed);
 }
 
-/// Threads the CPU stages will use, after [`set_threads`].
+/// Threads the CPU stages will use, after [`set_threads`]. Always 1 on wasm
+/// without thread support, where spawning a thread panics.
 pub fn threads() -> usize {
+    if cfg!(all(target_arch = "wasm32", not(target_feature = "atomics"))) {
+        return 1;
+    }
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
     match MAX_THREADS.load(Ordering::Relaxed) {
         0 => cores,
