@@ -27,12 +27,21 @@
 //!   cargo bench --bench cpu -- --objects 3000 --density 32
 //!   cargo bench --bench cpu -- --objects 3000 --density 32 --big 2 --page 2048
 //!
+//! With `--unwrap` it unwraps every mesh of the unwrap test set under each of
+//! its option sets and prints the time and the comparison metrics from
+//! `tests/support/unwrap_check.rs`: charts, pages, atlas size, seam length,
+//! fill, stretch, density spread and the narrowest gutter.
+//!
+//!   cargo bench --bench cpu -- --unwrap
+//!
 //! For a profile, build it with `cargo bench --bench cpu --no-run` and record the
 //! printed executable with `samply record <exe> --res 512 --repeat 1`; the bench
 //! profile keeps debug info for symbols.
 
 #[path = "../tests/support/fixture.rs"]
 mod fixture;
+#[path = "../tests/support/unwrap_check.rs"]
+mod unwrap_check;
 
 use std::time::{Duration, Instant};
 use viewport_lib_lightbake::denoise::{DenoiseParams, denoise, dilate};
@@ -55,6 +64,7 @@ struct Args {
     page: u32,
     big: usize,
     latency: u32,
+    unwrap: bool,
 }
 
 fn args() -> Args {
@@ -67,6 +77,7 @@ fn args() -> Args {
         page: 2048,
         big: 0,
         latency: 3,
+        unwrap: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(k) = it.next() {
@@ -78,6 +89,7 @@ fn args() -> Args {
             "--density" => a.density = it.next().and_then(|v| v.parse().ok()).expect("--density D"),
             "--page" => a.page = it.next().and_then(|v| v.parse().ok()).expect("--page P"),
             "--big" => a.big = it.next().and_then(|v| v.parse().ok()).expect("--big K"),
+            "--unwrap" => a.unwrap = true,
             "--latency" => a.latency = it.next().and_then(|v| v.parse().ok()).expect("--latency N"),
             // `cargo bench` passes `--bench`; ignore it and anything else.
             _ => {}
@@ -120,6 +132,10 @@ fn main() {
     viewport_lib_lightbake::set_threads(args.threads);
     if args.objects > 0 {
         scene(&args);
+        return;
+    }
+    if args.unwrap {
+        unwrap_table(&args);
         return;
     }
     println!(
@@ -436,6 +452,47 @@ fn scene(args: &Args) {
 }
 
 /// FNV-1a over the bit patterns, to compare two atlases without keeping both.
+/// Unwrap every mesh of the unwrap test set under each option set and print the
+/// time (fastest of `--repeat`) and the comparison metrics.
+fn unwrap_table(args: &Args) {
+    println!(
+        "unwrap test set, {} thread(s), fastest of {} run(s)\n",
+        viewport_lib_lightbake::threads(),
+        args.repeat
+    );
+    println!(
+        "{:<14} {:<17} {:>8} {} viol",
+        "mesh",
+        "options",
+        "ms",
+        unwrap_check::ROW_HEADER
+    );
+    let mut total = Duration::ZERO;
+    for case in unwrap_check::cases() {
+        for (label, opts) in unwrap_check::option_sets(&case) {
+            let (t, r) = best(args.repeat, || {
+                viewport_lib_lightbake::unwrap(&case.input(), &opts)
+            });
+            total += t;
+            match r {
+                Ok(r) => {
+                    let report = unwrap_check::check(&case, &opts, &r);
+                    println!(
+                        "{:<14} {:<17} {:>8.2} {} {}",
+                        case.name,
+                        label,
+                        ms(t),
+                        unwrap_check::row(&report.metrics),
+                        report.violations.len()
+                    );
+                }
+                Err(e) => println!("{:<14} {:<17} failed: {e}", case.name, label),
+            }
+        }
+    }
+    println!("\ntotal {:.1} ms", ms(total));
+}
+
 fn checksum(v: &[f32]) -> u64 {
     v.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, x| {
         (h ^ u64::from(x.to_bits())).wrapping_mul(0x0100_0000_01b3)
