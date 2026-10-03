@@ -250,8 +250,7 @@ fn native(input: &UnwrapInput, opts: &UnwrapOptions) -> Result<UnwrapResult, Unw
         .flat_map(|c| &c.faces)
         .map(|&f| topo.face_area[f as usize])
         .sum();
-    let extents: Vec<[f32; 2]> = charts.iter().map(|c| c.extent).collect();
-    let atlas = atlas::pack(&extents, area, opts);
+    let atlas = atlas::pack(&charts, area, opts);
     let (inv_w, inv_h) = (1.0 / atlas.width as f32, 1.0 / atlas.height as f32);
 
     // Chart and slot within it per face; degenerate faces get a chart id past
