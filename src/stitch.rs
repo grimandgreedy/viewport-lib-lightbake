@@ -33,9 +33,8 @@ pub struct StitchGeometry<'a> {
 /// correction smoothly into each chart, and stays anchored to the baked values.
 #[derive(Clone, Copy, Debug)]
 pub struct StitchParams {
-    /// Conjugate-gradient iterations. The smoothness term couples the whole
-    /// chart, so this needs more iterations than a purely local solve; 256 is a
-    /// safe default for an atlas of this size.
+    /// Cap on conjugate-gradient iterations. The solve normally stops earlier,
+    /// on `tolerance`; the default converges in about 100.
     pub iterations: u32,
     /// How strongly the result is held to the baked values. Smaller stitches the
     /// seam harder (at the cost of drifting further from the bake); larger keeps
@@ -50,6 +49,11 @@ pub struct StitchParams {
     /// combined with `smoothness` the correction still spreads smoothly instead
     /// of forming a ridge at the boundary.
     pub seam_weight: f32,
+    /// Stop once each channel's residual norm has fallen to this fraction of its
+    /// starting value. The default lands within a fraction of a percent of the
+    /// fully converged result. 0 runs to `iterations` (or to an absolute floor
+    /// near float precision).
+    pub tolerance: f32,
 }
 
 impl Default for StitchParams {
@@ -59,6 +63,7 @@ impl Default for StitchParams {
             data_weight: 0.01,
             smoothness: 1.0,
             seam_weight: 12.0,
+            tolerance: 3e-5,
         }
     }
 }
@@ -202,7 +207,11 @@ pub fn stitch_with_stats(
         return (radiance.to_vec(), stats);
     }
 
-    // 3. Variables are the covered texels. Map texel index -> variable index.
+    let lambda = params.data_weight.max(1e-4);
+    let mu = params.smoothness.max(0.0);
+
+    // 3. Variables are the covered texels. Solve for the correction d = x - o
+    //    rather than x: it is driven only by the seam mismatch, and starts at 0.
     let mut var_of = vec![u32::MAX; n];
     let mut texel_of: Vec<usize> = Vec::new();
     for i in 0..n {
@@ -212,198 +221,274 @@ pub fn stitch_with_stats(
         }
     }
     let nv = texel_of.len();
-    // Re-index rows into variable space.
-    let rows: Vec<Vec<(usize, f32)>> = rows
-        .into_iter()
-        .map(|r| {
-            r.entries
-                .into_iter()
-                .filter_map(|(idx, c)| {
-                    let v = var_of[idx];
-                    (v != u32::MAX).then_some((v as usize, c))
-                })
-                .collect()
-        })
-        .filter(|r: &Vec<(usize, f32)>| !r.is_empty())
-        .collect();
 
-    // Covered 4-neighbours per variable, for the correction-smoothness term. Two
-    // texels are neighbours only if both are covered and adjacent in the atlas
-    // (so smoothing never crosses the gutter into another chart).
-    let mut neighbours: Vec<Vec<usize>> = vec![Vec::new(); nv];
-    for (v, &i) in texel_of.iter().enumerate() {
-        let x = (i as i32) % w;
-        let y = (i as i32) / w;
+    // Seam rows in variable space, flattened (row k spans row_start[k]..[k+1]).
+    let mut row_start = vec![0u32];
+    let mut row_var: Vec<u32> = Vec::new();
+    let mut row_coef: Vec<f32> = Vec::new();
+    for row in &rows {
+        let before = row_var.len();
+        for &(idx, c) in &row.entries {
+            let v = var_of[idx];
+            if v != u32::MAX {
+                row_var.push(v);
+                row_coef.push(c);
+            }
+        }
+        if row_var.len() > before {
+            row_start.push(row_var.len() as u32);
+        }
+    }
+    let nrows = row_start.len() - 1;
+
+    // Covered 4-neighbours, for the smoothness term, flattened like the rows.
+    // Two texels are neighbours only if both are covered and adjacent in the
+    // atlas, so smoothing never crosses the gutter into another chart.
+    let mut nb_start = Vec::with_capacity(nv + 1);
+    nb_start.push(0u32);
+    let mut nb: Vec<u32> = Vec::with_capacity(nv * 4);
+    for &i in &texel_of {
+        let (x, y) = ((i as i32) % w, (i as i32) / w);
         for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
             let (sx, sy) = (x + dx, y + dy);
             if sx < 0 || sy < 0 || sx >= w || sy >= h {
                 continue;
             }
-            let ni = (sy * w + sx) as usize;
-            let nv_ = var_of[ni];
-            if nv_ != u32::MAX {
-                neighbours[v].push(nv_ as usize);
+            let v = var_of[(sy * w + sx) as usize];
+            if v != u32::MAX {
+                nb.push(v);
             }
         }
+        nb_start.push(nb.len() as u32);
     }
 
     stats.variables = nv;
-    stats.seam_rows = rows.len();
+    stats.seam_rows = nrows;
 
-    let lambda = params.data_weight.max(1e-4);
-    let mu = params.smoothness.max(0.0);
-
-    // Diagonal of M = R^T R + mu L + lambda I, for Jacobi preconditioning. The
-    // smoothness term couples the whole chart, so plain CG spreads a correction
-    // only ~one texel per iteration and needs O(chart width) iterations to
-    // converge; the diagonal preconditioner cuts that sharply, which is what
-    // drives the residual seam below visible at a fixed iteration budget.
-    let mut diag = vec![lambda; nv];
-    for i in 0..nv {
-        diag[i] += mu * neighbours[i].len() as f32;
+    // Inverse diagonal of M = R^T R + mu L + lambda I, the Jacobi
+    // preconditioner. The smoothness term couples the whole chart, so plain CG
+    // spreads a correction about one texel per iteration; scaling by the
+    // diagonal cuts the iterations needed sharply.
+    let mut inv_diag: Vec<f32> = nb_start
+        .windows(2)
+        .map(|w| lambda + mu * (w[1] - w[0]) as f32)
+        .collect();
+    for (&v, &c) in row_var.iter().zip(&row_coef) {
+        inv_diag[v as usize] += c * c;
     }
-    for row in &rows {
-        for &(vi, c) in row {
-            diag[vi] += c * c;
+    for d in &mut inv_diag {
+        *d = if *d > 1e-20 { 1.0 / *d } else { 1.0 };
+    }
+
+    // 4. Solve (R^T R + mu L + lambda I) d = -R^T R o for all three channels at
+    //    once with preconditioned conjugate gradient, matrix-free. R makes the
+    //    two sides of each seam agree; the graph Laplacian L spreads that
+    //    correction smoothly into the chart (so no step is left at the edge);
+    //    lambda keeps the far interior anchored to the baked value o.
+    let op = Operator {
+        row_start: &row_start,
+        row_var: &row_var,
+        row_coef: &row_coef,
+        nb_start: &nb_start,
+        nb: &nb,
+        lambda,
+        mu,
+    };
+    let o: Vec<[f32; 3]> = texel_of
+        .iter()
+        .map(|&i| [radiance[i][0], radiance[i][1], radiance[i][2]])
+        .collect();
+    // b = -R^T R o.
+    let mut b = vec![[0.0f32; 3]; nv];
+    for k in 0..nrows {
+        let span = row_start[k] as usize..row_start[k + 1] as usize;
+        let mut ro = [0.0f32; 3];
+        for e in span.clone() {
+            let ov = o[row_var[e] as usize];
+            for c in 0..3 {
+                ro[c] += row_coef[e] * ov[c];
+            }
+        }
+        for e in span {
+            let bv = &mut b[row_var[e] as usize];
+            for c in 0..3 {
+                bv[c] -= row_coef[e] * ro[c];
+            }
         }
     }
+    let solve = conjugate_gradient(&op, &inv_diag, &b, params);
+    stats.iterations = solve.iterations;
+    stats.residual = solve.residual;
 
-    // 4. Solve (R^T R + mu L + lambda I) x = mu L o + lambda o per channel with
-    //    preconditioned conjugate gradient, matrix-free. R makes the two sides of
-    //    each seam agree; the graph Laplacian L spreads that correction smoothly
-    //    across the chart (so no gradient is left at the edge); lambda keeps the
-    //    far interior anchored to the baked value o.
     let mut out = radiance.to_vec();
-    for ch in 0..3 {
-        let o: Vec<f32> = texel_of.iter().map(|&i| radiance[i][ch]).collect();
-        let lo = laplacian(&neighbours, &o);
-        let b: Vec<f32> = (0..nv).map(|i| mu * lo[i] + lambda * o[i]).collect();
-        let (x, iters, residual) = conjugate_gradient(
-            &rows,
-            &neighbours,
-            &diag,
-            lambda,
-            mu,
-            &b,
-            &o,
-            params.iterations as usize,
-            nv,
-        );
-        stats.iterations[ch] = iters;
-        stats.residual[ch] = residual;
-        for (v, &i) in texel_of.iter().enumerate() {
-            out[i][ch] = x[v];
+    for (v, &i) in texel_of.iter().enumerate() {
+        for c in 0..3 {
+            out[i][c] = o[v][c] + solve.d[v][c];
         }
     }
     (out, stats)
 }
 
-/// Graph Laplacian: `(L v)_i = sum_{j ~ i} (v_i - v_j)` over covered neighbours.
-fn laplacian(neighbours: &[Vec<usize>], v: &[f32]) -> Vec<f32> {
-    let mut out = vec![0.0f32; v.len()];
-    for (i, ns) in neighbours.iter().enumerate() {
-        let mut acc = 0.0f32;
-        for &j in ns {
-            acc += v[i] - v[j];
-        }
-        out[i] = acc;
-    }
-    out
-}
-
-/// Solve `(R^T R + mu L + lambda I) x = b` with Jacobi-preconditioned conjugate
-/// gradient, applying the operator matrix-free. `diag` is the operator diagonal
-/// (the preconditioner); `x0` seeds the iterate. Returns the solution, the
-/// iterations run, and the final residual norm relative to the starting one.
-#[allow(clippy::too_many_arguments)]
-fn conjugate_gradient(
-    rows: &[Vec<(usize, f32)>],
-    neighbours: &[Vec<usize>],
-    diag: &[f32],
+/// The stitch system `M = R^T R + mu L + lambda I` over the unknowns, applied
+/// without forming it.
+struct Operator<'a> {
+    row_start: &'a [u32],
+    row_var: &'a [u32],
+    row_coef: &'a [f32],
+    nb_start: &'a [u32],
+    nb: &'a [u32],
     lambda: f32,
     mu: f32,
-    b: &[f32],
-    x0: &[f32],
-    iters: usize,
-    nv: usize,
-) -> (Vec<f32>, u32, f32) {
-    // M v = R^T (R v) + mu L v + lambda v
-    let apply = |v: &[f32]| -> Vec<f32> {
-        let mut rv = vec![0.0f32; rows.len()];
-        for (k, row) in rows.iter().enumerate() {
-            let mut d = 0.0f32;
-            for &(vi, c) in row {
-                d += c * v[vi];
-            }
-            rv[k] = d;
-        }
-        let mut out = vec![0.0f32; nv];
-        for (k, row) in rows.iter().enumerate() {
-            let y = rv[k];
-            for &(vi, c) in row {
-                out[vi] += c * y;
-            }
-        }
-        let lv = laplacian(neighbours, v);
-        for i in 0..nv {
-            out[i] += mu * lv[i] + lambda * v[i];
-        }
-        out
-    };
-    // Jacobi preconditioner: z = r / diag.
-    let precond = |r: &[f32]| -> Vec<f32> {
-        (0..nv)
-            .map(|i| {
-                if diag[i] > 1e-20 {
-                    r[i] / diag[i]
-                } else {
-                    r[i]
-                }
-            })
-            .collect()
-    };
-
-    let mut x = x0.to_vec();
-    let ax = apply(&x);
-    let mut r: Vec<f32> = (0..nv).map(|i| b[i] - ax[i]).collect();
-    let mut z = precond(&r);
-    let mut p = z.clone();
-    let mut rz = dot(&r, &z);
-    let rr0 = dot(&r, &r);
-    if rr0 <= 1e-20 {
-        return (x, 0, 0.0);
-    }
-    let mut rr = rr0;
-    let mut done = 0u32;
-    for _ in 0..iters {
-        let ap = apply(&p);
-        let denom = dot(&p, &ap);
-        if denom.abs() <= 1e-20 {
-            break;
-        }
-        done += 1;
-        let alpha = rz / denom;
-        for i in 0..nv {
-            x[i] += alpha * p[i];
-            r[i] -= alpha * ap[i];
-        }
-        rr = dot(&r, &r);
-        if rr <= 1e-14 {
-            break;
-        }
-        z = precond(&r);
-        let rz_new = dot(&r, &z);
-        let beta = rz_new / rz;
-        for i in 0..nv {
-            p[i] = z[i] + beta * p[i];
-        }
-        rz = rz_new;
-    }
-    (x, done, (rr / rr0).sqrt())
 }
 
-fn dot(a: &[f32], b: &[f32]) -> f32 {
-    a.iter().zip(b).map(|(x, y)| x * y).sum()
+impl Operator<'_> {
+    /// `out = M v`. `rv` is scratch, one entry per seam row.
+    fn apply(&self, v: &[[f32; 3]], out: &mut [[f32; 3]], rv: &mut [[f32; 3]]) {
+        // lambda v + mu L v, where (L v)_i = sum over neighbours of v_i - v_j.
+        for i in 0..v.len() {
+            let ns = &self.nb[self.nb_start[i] as usize..self.nb_start[i + 1] as usize];
+            let mut sum = [0.0f32; 3];
+            for &j in ns {
+                let vj = v[j as usize];
+                for c in 0..3 {
+                    sum[c] += vj[c];
+                }
+            }
+            let s = self.lambda + self.mu * ns.len() as f32;
+            for c in 0..3 {
+                out[i][c] = s * v[i][c] - self.mu * sum[c];
+            }
+        }
+        // + R^T (R v).
+        for (k, r) in rv.iter_mut().enumerate() {
+            let mut d = [0.0f32; 3];
+            for e in self.row_start[k] as usize..self.row_start[k + 1] as usize {
+                let vv = v[self.row_var[e] as usize];
+                for c in 0..3 {
+                    d[c] += self.row_coef[e] * vv[c];
+                }
+            }
+            *r = d;
+        }
+        for (k, r) in rv.iter().enumerate() {
+            for e in self.row_start[k] as usize..self.row_start[k + 1] as usize {
+                let o = &mut out[self.row_var[e] as usize];
+                for c in 0..3 {
+                    o[c] += self.row_coef[e] * r[c];
+                }
+            }
+        }
+    }
+}
+
+struct Solve {
+    d: Vec<[f32; 3]>,
+    iterations: [u32; 3],
+    residual: [f32; 3],
+}
+
+/// Solve `M d = b` from `d = 0` with Jacobi-preconditioned conjugate gradient,
+/// all three channels in lockstep: one operator pass per iteration serves every
+/// channel, and a channel stops updating once its residual norm has fallen to
+/// `params.tolerance` of its starting value (or to an absolute floor).
+fn conjugate_gradient(
+    op: &Operator,
+    inv_diag: &[f32],
+    b: &[[f32; 3]],
+    params: &StitchParams,
+) -> Solve {
+    let nv = b.len();
+    let nrows = op.row_start.len() - 1;
+    let mut d = vec![[0.0f32; 3]; nv];
+    let mut r = b.to_vec();
+    let mut z: Vec<[f32; 3]> = (0..nv)
+        .map(|i| {
+            [
+                r[i][0] * inv_diag[i],
+                r[i][1] * inv_diag[i],
+                r[i][2] * inv_diag[i],
+            ]
+        })
+        .collect();
+    let mut p = z.clone();
+    let mut ap = vec![[0.0f32; 3]; nv];
+    let mut rv = vec![[0.0f32; 3]; nrows];
+
+    let rr0 = dot3(&r, &r);
+    let mut rz = dot3(&r, &z);
+    let tol2 = params.tolerance.max(0.0) * params.tolerance.max(0.0);
+    let mut active = [true; 3];
+    let mut iterations = [0u32; 3];
+    let mut rr = rr0;
+    for c in 0..3 {
+        if rr0[c] <= 1e-20 {
+            active[c] = false;
+        }
+    }
+    for _ in 0..params.iterations {
+        if !active.iter().any(|&a| a) {
+            break;
+        }
+        op.apply(&p, &mut ap, &mut rv);
+        let pap = dot3(&p, &ap);
+        let mut alpha = [0.0f32; 3];
+        for c in 0..3 {
+            if active[c] && pap[c].abs() <= 1e-20 {
+                active[c] = false;
+            }
+            if active[c] {
+                alpha[c] = rz[c] / pap[c];
+                iterations[c] += 1;
+            }
+        }
+        for i in 0..nv {
+            for c in 0..3 {
+                d[i][c] += alpha[c] * p[i][c];
+                r[i][c] -= alpha[c] * ap[i][c];
+            }
+        }
+        rr = dot3(&r, &r);
+        for c in 0..3 {
+            if active[c] && (rr[c] <= 1e-14 || rr[c] <= tol2 * rr0[c]) {
+                active[c] = false;
+            }
+        }
+        for i in 0..nv {
+            for c in 0..3 {
+                z[i][c] = r[i][c] * inv_diag[i];
+            }
+        }
+        let rz_new = dot3(&r, &z);
+        for c in 0..3 {
+            let beta = if active[c] { rz_new[c] / rz[c] } else { 0.0 };
+            for i in 0..nv {
+                p[i][c] = z[i][c] + beta * p[i][c];
+            }
+            rz[c] = rz_new[c];
+        }
+    }
+    let mut residual = [0.0f32; 3];
+    for c in 0..3 {
+        if rr0[c] > 0.0 {
+            residual[c] = (rr[c] / rr0[c]).sqrt();
+        }
+    }
+    Solve {
+        d,
+        iterations,
+        residual,
+    }
+}
+
+/// Per-channel dot product, accumulated in f64.
+fn dot3(a: &[[f32; 3]], b: &[[f32; 3]]) -> [f32; 3] {
+    let mut s = [0.0f64; 3];
+    for (x, y) in a.iter().zip(b) {
+        for c in 0..3 {
+            s[c] += f64::from(x[c]) * f64::from(y[c]);
+        }
+    }
+    [s[0] as f32, s[1] as f32, s[2] as f32]
 }
 
 /// Assign a canonical id per output vertex by welding coincident positions.

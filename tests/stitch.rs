@@ -199,6 +199,7 @@ fn default_stitch_matches_a_converged_solve() {
 
     let converged_params = StitchParams {
         iterations: 5000,
+        tolerance: 0.0,
         ..StitchParams::default()
     };
     let (reference, ref_stats) =

@@ -23,6 +23,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   --bench showcase` replays the showcase's bake on a real device and splits its
   wall time into GPU passes and each CPU stage.
 
+### Changed
+- `stitch` is about 4x faster. The solve stops once each channel's residual has
+  fallen to `StitchParams::tolerance` of its start (new field, default `3e-5`)
+  instead of running to float precision, and solves all three channels in one
+  pass. Results stay within 0.25% of the fully converged solve; set `tolerance`
+  to `0.0` for the old behaviour. `StitchParams` gained a field, so struct
+  literals need `..Default::default()`.
+
 ## [0.1.0] - 2026-08-10
 
 Initial release. Offline lightmap bake tools for viewport-lib: the CPU-side steps
