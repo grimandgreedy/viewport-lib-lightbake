@@ -24,6 +24,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   wall time into GPU passes and each CPU stage.
 - `set_threads` / `threads`: cap the threads the CPU stages use (`0`, the
   default, uses every core; `1` keeps everything on the calling thread).
+- `unwrap_many`: unwrap several meshes at once, one per thread, results in
+  input order. The batch takes about as long as its slowest mesh.
+- The `showcase` bench's `--quality` mode measures a bake's error against a
+  high-sample reference for a range of sample counts and denoise pass counts.
 
 ### Changed
 - `stitch` is about 4x faster. The solve stops once each channel's residual has
@@ -37,6 +41,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   blocks, so results are bit-identical for any thread count. On wasm without
   thread support they always run on the calling thread. In the
   viewport-lib showcase bake this cuts CPU cleanup from 1.5 s to 0.35 s.
+
+- `bake_scene` unwraps its objects in parallel. `BakeStage::Unwrapped`
+  reports still arrive on the calling thread, one per object, but can now come
+  out of object order.
 
 ### Fixed
 - `stitch` results no longer vary slightly from run to run: seam edges were

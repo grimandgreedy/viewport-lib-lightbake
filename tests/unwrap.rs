@@ -1,4 +1,4 @@
-use viewport_lib_lightbake::{UnwrapError, UnwrapInput, UnwrapOptions, unwrap};
+use viewport_lib_lightbake::{UnwrapError, UnwrapInput, UnwrapOptions, unwrap, unwrap_many};
 
 /// Axis-aligned unit cube centred at the origin: 8 shared corners, 12 triangles.
 fn cube() -> (Vec<[f32; 3]>, Vec<u32>) {
@@ -215,4 +215,55 @@ fn rejects_bad_input() {
         unwrap(&bad_normals, &UnwrapOptions::default()),
         Err(UnwrapError::NormalCountMismatch)
     ));
+}
+
+#[test]
+fn unwrap_many_matches_unwrap_in_order() {
+    let (cp, ci) = cube();
+    let quad_p = [
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [1.0, 1.0, 0.0],
+        [0.0, 1.0, 0.0],
+    ];
+    let quad_i = [0u32, 1, 2, 0, 2, 3];
+    let opts = UnwrapOptions {
+        resolution: 64,
+        ..Default::default()
+    };
+    let jobs = [
+        (
+            UnwrapInput {
+                positions: &cp,
+                normals: None,
+                indices: &ci,
+            },
+            opts,
+        ),
+        (
+            UnwrapInput {
+                positions: &quad_p,
+                normals: None,
+                indices: &quad_i,
+            },
+            opts,
+        ),
+        (
+            UnwrapInput {
+                positions: &cp,
+                normals: None,
+                indices: &ci,
+            },
+            opts,
+        ),
+    ];
+    let many = unwrap_many(&jobs);
+    assert_eq!(many.len(), jobs.len());
+    for ((input, o), got) in jobs.iter().zip(many) {
+        let want = unwrap(input, o).unwrap();
+        let got = got.unwrap();
+        assert_eq!(got.uv1, want.uv1);
+        assert_eq!(got.indices, want.indices);
+        assert_eq!((got.width, got.height), (want.width, want.height));
+    }
 }

@@ -14,7 +14,10 @@
 use crate::denoise::{DenoiseParams, denoise, dilate};
 use crate::encode::encode_non_directional;
 use crate::stitch::{StitchGeometry, StitchParams, stitch};
-use crate::{SceneAtlasItem, ScenePlacement, UnwrapInput, UnwrapOptions, pack_scene_atlas, unwrap};
+use crate::{
+    SceneAtlasItem, ScenePlacement, UnwrapInput, UnwrapOptions, UnwrapResult, pack_scene_atlas,
+    unwrap,
+};
 
 /// One object to bake. Local geometry plus a world transform; UV1 is produced by
 /// the unwrap inside [`bake_scene`], so the caller does not supply it.
@@ -283,6 +286,91 @@ fn bake_one_object(
     (w, h, radiance)
 }
 
+/// Unwrap every object, several at once (up to [`crate::threads`]). Each
+/// [`BakeStage::Unwrapped`] report fires on the calling thread as that object
+/// finishes, so reports can arrive out of object order. A cancel stops new
+/// unwraps from starting, waits for the ones running, and returns `None`.
+fn unwrap_with_progress(
+    objects: &[SceneBakeObject<'_>],
+    opts: &UnwrapOptions,
+    progress: &mut dyn FnMut(BakeProgress) -> BakeControl,
+) -> Option<Vec<UnwrapResult>> {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let total = objects.len();
+    let run = |obj: &SceneBakeObject<'_>| {
+        unwrap(
+            &UnwrapInput {
+                positions: obj.positions,
+                normals: Some(obj.normals),
+                indices: obj.indices,
+            },
+            opts,
+        )
+        .expect("scene bake unwrap")
+    };
+    let workers = crate::threads().min(total);
+    if workers <= 1 {
+        let mut out = Vec::with_capacity(total);
+        for (i, obj) in objects.iter().enumerate() {
+            out.push(run(obj));
+            let report = BakeProgress {
+                object: i,
+                total,
+                stage: BakeStage::Unwrapped,
+            };
+            if progress(report) == BakeControl::Cancel {
+                return None;
+            }
+        }
+        return Some(out);
+    }
+
+    let next = AtomicUsize::new(0);
+    let cancelled = AtomicBool::new(false);
+    let (tx, rx) = std::sync::mpsc::channel::<(usize, UnwrapResult)>();
+    let mut out: Vec<Option<UnwrapResult>> = (0..total).map(|_| None).collect();
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            let tx = tx.clone();
+            let (next, cancelled, run) = (&next, &cancelled, &run);
+            s.spawn(move || {
+                while !cancelled.load(Ordering::Relaxed) {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(obj) = objects.get(i) else { break };
+                    if tx.send((i, run(obj))).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        drop(tx);
+        // Report on this thread as each unwrap lands; the loop ends once every
+        // worker has finished and dropped its sender.
+        for (i, un) in rx {
+            out[i] = Some(un);
+            if cancelled.load(Ordering::Relaxed) {
+                continue;
+            }
+            let report = BakeProgress {
+                object: i,
+                total,
+                stage: BakeStage::Unwrapped,
+            };
+            if progress(report) == BakeControl::Cancel {
+                cancelled.store(true, Ordering::Relaxed);
+            }
+        }
+    });
+    if cancelled.load(Ordering::Relaxed) {
+        return None;
+    }
+    Some(
+        out.into_iter()
+            .map(|u| u.expect("every object unwrapped"))
+            .collect(),
+    )
+}
+
 /// Blit one object's `(src_w, src_h)` radiance into its rectangle of the shared
 /// atlas (`page` x `page` per layer). Clamped to the placement rectangle, so an
 /// object slightly larger than its slot is cropped rather than overrunning.
@@ -489,14 +577,15 @@ pub fn bake_scene(
 /// `progress` is called as each object finishes unwrapping ([`BakeStage::Unwrapped`]),
 /// as each finishes its GI bake ([`BakeStage::Baked`]), and once when packing is done
 /// ([`BakeStage::Packed`]). Returning [`BakeControl::Cancel`] stops the bake and
-/// returns `None`; a cancel during unwrap avoids the GPU work entirely.
+/// returns `None`; a cancel during unwrap avoids the GPU work entirely. Objects
+/// unwrap several at a time, so their [`BakeStage::Unwrapped`] reports can arrive
+/// out of object order; every other report is in order.
 pub fn bake_scene_with_progress(
     objects: &[SceneBakeObject<'_>],
     passes: &mut dyn SceneBakePasses,
     opts: &SceneBakeOptions,
     progress: &mut dyn FnMut(BakeProgress) -> BakeControl,
 ) -> Option<SceneBake> {
-    let total = objects.len();
     // Unwrap each object up front and keep the unwrapped geometry alive so the
     // prepared objects can borrow it.
     struct Un {
@@ -508,23 +597,16 @@ pub fn bake_scene_with_progress(
         height: u32,
         model: [[f32; 4]; 4],
     }
-    let mut uns: Vec<Un> = Vec::with_capacity(objects.len());
-    for (i, obj) in objects.iter().enumerate() {
-        let un = unwrap(
-            &UnwrapInput {
-                positions: obj.positions,
-                normals: Some(obj.normals),
-                indices: obj.indices,
-            },
-            &UnwrapOptions {
-                resolution: opts.unwrap_resolution,
-                texels_per_unit: opts.texels_per_unit,
-                padding: opts.padding,
-                ..Default::default()
-            },
-        )
-        .expect("scene bake unwrap");
-        uns.push(Un {
+    let unwrap_opts = UnwrapOptions {
+        resolution: opts.unwrap_resolution,
+        texels_per_unit: opts.texels_per_unit,
+        padding: opts.padding,
+        ..Default::default()
+    };
+    let uns = unwrap_with_progress(objects, &unwrap_opts, progress)?
+        .into_iter()
+        .zip(objects)
+        .map(|(un, obj)| Un {
             width: un.width,
             height: un.height,
             positions: un.positions,
@@ -532,17 +614,8 @@ pub fn bake_scene_with_progress(
             uv1: un.uv1,
             indices: un.indices,
             model: obj.model,
-        });
-
-        if progress(BakeProgress {
-            object: i,
-            total,
-            stage: BakeStage::Unwrapped,
-        }) == BakeControl::Cancel
-        {
-            return None;
-        }
-    }
+        })
+        .collect::<Vec<_>>();
 
     let prepared: Vec<PreparedObject<'_>> = uns
         .iter()

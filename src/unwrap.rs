@@ -6,6 +6,7 @@ use xatlas_rs_v2::{ChartOptions, IndexData, MeshData, MeshDecl, PackOptions, Xat
 /// lists triangle corners into it. `normals`, if given, must be one per vertex
 /// and is passed to xatlas as a chart-seam hint and carried through to the
 /// output; when absent, output normals are computed from the geometry.
+#[derive(Clone, Copy, Debug)]
 pub struct UnwrapInput<'a> {
     /// Object-space vertex positions.
     pub positions: &'a [[f32; 3]],
@@ -17,6 +18,7 @@ pub struct UnwrapInput<'a> {
 
 /// Atlas sizing and chart-packing controls. [`UnwrapOptions::default`] targets a
 /// single roughly 1024x1024 atlas with a one-texel gutter around each chart.
+#[derive(Clone, Copy, Debug)]
 pub struct UnwrapOptions {
     /// Fixed atlas resolution in texels. If 0, xatlas estimates a resolution
     /// from `texels_per_unit` (or, if that is also 0, a ~1024x1024 atlas).
@@ -141,6 +143,16 @@ impl std::error::Error for UnwrapError {}
 /// any given `normals` only hint chart seams) and returns a re-indexed mesh
 /// whose [`UnwrapResult::uv1`] gives every triangle its own non-overlapping spot
 /// in a `width` x `height` atlas.
+/// [`unwrap`] several meshes at once, one per thread (up to
+/// [`threads`](crate::threads)). Results come back in input order. Each mesh is
+/// an independent xatlas run, so this is the way to cut setup time for a scene:
+/// the whole call takes about as long as its slowest mesh.
+pub fn unwrap_many(
+    jobs: &[(UnwrapInput<'_>, UnwrapOptions)],
+) -> Vec<Result<UnwrapResult, UnwrapError>> {
+    crate::par::map(jobs, |_, (input, opts)| unwrap(input, opts))
+}
+
 pub fn unwrap(input: &UnwrapInput, opts: &UnwrapOptions) -> Result<UnwrapResult, UnwrapError> {
     if input.positions.is_empty() || input.indices.is_empty() {
         return Err(UnwrapError::EmptyMesh);

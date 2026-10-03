@@ -13,9 +13,20 @@
 //! handed are kept so its stages can be re-run and timed one by one, with the
 //! same parameters it uses. Each stitch reports its solve size and convergence.
 //!
+//! With `--quality`, it instead measures how far a bake at a given sample count
+//! is from a high-sample reference, with and without the denoiser, so the
+//! sample count can be chosen against a number rather than by eye. Every baked
+//! piece is traced once at `--reference` samples (default 1024), then at each
+//! count in `--counts` (default 8,16,32,64,128); each result is denoised with
+//! each pass count in `--passes` (default 0,5; 0 is no denoise), stitched, and
+//! compared with the stitched reference over covered texels. Errors are reported as RMSE relative to the reference,
+//! and in 8-bit display code values after a Reinhard tonemap and gamma 2.2 (so
+//! about 1 is the smallest visible step).
+//!
 //! Run (needs a GPU):
 //!   cargo bench --features gpu-bench --bench showcase
 //!   cargo bench --features gpu-bench --bench showcase -- --samples 128 --no-denoise
+//!   cargo bench --features gpu-bench --bench showcase -- --quality --passes 0,2,3,4,5
 
 use glam::{Mat3, Mat4, Vec3};
 use std::time::{Duration, Instant};
@@ -31,7 +42,7 @@ use viewport_lib_lightbake::stitch::{
 use viewport_lib_lightbake::{
     BakeControl, BakeGeometry, BakeStage, GiBake, PreparedObject, SceneBakeOptions,
     SceneBakePasses, TexelGbuffer, UnwrapInput, UnwrapOptions, UnwrapResult,
-    bake_scene_prepared_with_progress, unwrap,
+    bake_scene_prepared_with_progress, unwrap_many,
 };
 
 /// Requested unwrap resolution, as in the showcase.
@@ -49,18 +60,45 @@ const KNOT_ALBEDO: [f32; 3] = [0.72, 0.58, 0.82];
 struct Args {
     samples: u32,
     denoise: bool,
+    quality: bool,
+    reference: u32,
+    counts: Vec<u32>,
+    passes: Vec<u32>,
 }
 
 fn args() -> Args {
     let mut a = Args {
         samples: 64,
         denoise: true,
+        quality: false,
+        reference: 1024,
+        counts: vec![8, 16, 32, 64, 128],
+        passes: vec![0, 5],
     };
     let mut it = std::env::args().skip(1);
     while let Some(k) = it.next() {
         match k.as_str() {
             "--samples" => a.samples = it.next().and_then(|v| v.parse().ok()).expect("--samples N"),
             "--no-denoise" => a.denoise = false,
+            "--quality" => a.quality = true,
+            "--reference" => {
+                a.reference = it
+                    .next()
+                    .and_then(|v| v.parse().ok())
+                    .expect("--reference N")
+            }
+            "--counts" => {
+                a.counts = it
+                    .next()
+                    .map(|v| v.split(',').filter_map(|n| n.parse().ok()).collect())
+                    .expect("--counts 8,16,32")
+            }
+            "--passes" => {
+                a.passes = it
+                    .next()
+                    .map(|v| v.split(',').filter_map(|n| n.parse().ok()).collect())
+                    .expect("--passes 0,3,5")
+            }
             // `cargo bench` passes `--bench`; ignore it and anything else.
             _ => {}
         }
@@ -167,6 +205,11 @@ fn main() {
         );
     }
 
+    if args.quality {
+        quality(&device, &queue, &scene, &pieces, &args);
+        return;
+    }
+
     let bake_start = Instant::now();
 
     // Per-piece path.
@@ -208,7 +251,7 @@ fn main() {
         device: &device,
         queue: &queue,
         scene: &scene,
-        settings: settings.clone(),
+        settings,
         gpu: &gpu_clock,
         gbuffer: Duration::ZERO,
         gbuffers: 0,
@@ -542,6 +585,231 @@ fn bake_piece(
     }
 }
 
+/// One baked piece's inputs for the quality sweep: its G-buffer per page.
+struct QualityPiece<'a> {
+    piece: &'a Piece,
+    gbufs: Vec<Option<viewport_lib::bake::TexelGBuffer>>,
+}
+
+/// Trace every page of `q` at `samples` with `seed`. Returns the raw page
+/// atlases (empty for a page with no charts) and the trace time.
+fn trace_for_quality(
+    device: &gpu::Device,
+    queue: &gpu::Queue,
+    tracer: &mut Tracer,
+    q: &QualityPiece,
+    samples: u32,
+    seed: u32,
+) -> (Vec<Vec<[f32; 4]>>, Duration) {
+    let settings = RtSettings {
+        samples,
+        max_bounces: 4,
+        denoise: false,
+        seed,
+    };
+    let mut trace = Duration::ZERO;
+    let pages = q
+        .gbufs
+        .iter()
+        .map(|g| {
+            let Some(g) = g else { return Vec::new() };
+            let s = Instant::now();
+            let bake = tracer.bake_directional(
+                device,
+                queue,
+                &TexelSurfaces {
+                    width: g.width,
+                    height: g.height,
+                    world_pos: &g.world_pos,
+                    world_normal: &g.world_normal,
+                },
+                &settings,
+            );
+            trace += s.elapsed();
+            to_rgba4(&bake.irradiance)
+        })
+        .collect();
+    (pages, trace)
+}
+
+/// Denoise each page with `passes` a-trous passes (none for 0), then stitch the
+/// pages stacked, as the bake does. Returns the stacked atlas.
+fn clean_for_quality(q: &QualityPiece, raw: &[Vec<[f32; 4]>], passes: u32) -> Vec<[f32; 4]> {
+    let p = q.piece;
+    let (aw, ah) = (p.atlas_w, p.atlas_h);
+    let pages = p.atlas_count.max(1);
+    let page_texels = (aw * ah) as usize;
+    let params = DenoiseParams {
+        iterations: passes,
+        ..DenoiseParams::default()
+    };
+    let mut stacked = Vec::with_capacity(page_texels * pages as usize);
+    for (r, g) in raw.iter().zip(&q.gbufs) {
+        match g {
+            Some(g) if passes > 0 => {
+                stacked.extend(denoise(r, &g.world_pos, &g.world_normal, aw, ah, &params))
+            }
+            Some(_) => stacked.extend_from_slice(r),
+            None => stacked.extend(std::iter::repeat_n([0.0f32; 4], page_texels)),
+        }
+    }
+    let inv = 1.0 / pages as f32;
+    let uv: Vec<[f32; 2]> = p
+        .uv1
+        .iter()
+        .enumerate()
+        .map(|(v, u)| {
+            let page = p.pages.get(v).copied().unwrap_or(0).min(pages - 1) as f32;
+            [u[0], (u[1] + page) * inv]
+        })
+        .collect();
+    let geom = StitchGeometry {
+        positions: &p.pos,
+        uv1: &uv,
+        indices: &p.idx,
+    };
+    stitch_with_stats(&stacked, aw, ah * pages, &geom, &StitchParams::default()).0
+}
+
+/// Error sums of an atlas against the reference, over texels covered in both.
+#[derive(Default, Clone, Copy)]
+struct ErrSum {
+    sq: f64,
+    ref_sq: f64,
+    code_abs: f64,
+    texels: u64,
+}
+
+impl ErrSum {
+    fn add(&mut self, out: &[[f32; 4]], reference: &[[f32; 4]], codes: &mut Vec<f32>) {
+        // Displayed radiance is E / pi (the renderer multiplies by albedo).
+        let inv_pi = 1.0 / std::f32::consts::PI;
+        let code = |v: f32| {
+            let v = (v * inv_pi).max(0.0);
+            255.0 * (v / (1.0 + v)).powf(1.0 / 2.2)
+        };
+        for (o, r) in out.iter().zip(reference) {
+            if o[3] <= 0.5 || r[3] <= 0.5 {
+                continue;
+            }
+            for c in 0..3 {
+                let d = f64::from(o[c] - r[c]);
+                self.sq += d * d;
+                self.ref_sq += f64::from(r[c]) * f64::from(r[c]);
+                let e = (code(o[c]) - code(r[c])).abs();
+                self.code_abs += f64::from(e);
+                codes.push(e);
+            }
+            self.texels += 1;
+        }
+    }
+
+    fn rel_rmse(&self) -> f64 {
+        (self.sq / self.ref_sq.max(1e-30)).sqrt()
+    }
+
+    fn mean_code(&self) -> f64 {
+        self.code_abs / (self.texels as f64 * 3.0).max(1.0)
+    }
+}
+
+fn percentile(v: &mut [f32], q: f64) -> f32 {
+    if v.is_empty() {
+        return 0.0;
+    }
+    let k = ((v.len() - 1) as f64 * q).round() as usize;
+    *v.select_nth_unstable_by(k, |a, b| a.total_cmp(b)).1
+}
+
+/// The `--quality` sweep: error against a high-sample reference, per sample
+/// count, with and without the denoiser.
+fn quality(
+    device: &gpu::Device,
+    queue: &gpu::Queue,
+    scene: &RtScene,
+    pieces: &[Piece],
+    args: &Args,
+) {
+    let baked: Vec<QualityPiece> = pieces
+        .iter()
+        .filter(|p| p.path != Path::Context)
+        .map(|p| QualityPiece {
+            piece: p,
+            gbufs: (0..p.atlas_count.max(1))
+                .map(|page| {
+                    let idx = page_indices(&p.idx, &p.pages, page);
+                    (!idx.is_empty()).then(|| {
+                        rasterize_texel_gbuffer(
+                            device,
+                            queue,
+                            &TexelGeometry {
+                                positions: &p.pos,
+                                normals: &p.nrm,
+                                uv1: &p.uv1,
+                                indices: &idx,
+                                model: p.xf,
+                            },
+                            p.atlas_w,
+                            p.atlas_h,
+                        )
+                    })
+                })
+                .collect(),
+        })
+        .collect();
+    let mut tracer = Tracer::new(device, queue, scene);
+
+    let s = Instant::now();
+    let reference: Vec<Vec<[f32; 4]>> = baked
+        .iter()
+        .map(|q| {
+            let (raw, _) = trace_for_quality(device, queue, &mut tracer, q, args.reference, 7919);
+            clean_for_quality(q, &raw, 0)
+        })
+        .collect();
+    println!(
+        "\nquality: reference {} samples ({:.1} s), all {} baked pieces, covered texels only",
+        args.reference,
+        s.elapsed().as_secs_f64(),
+        baked.len()
+    );
+    println!(
+        "  {:>7} {:>9} {:>7} | {:>9} {:>9} {:>9}",
+        "samples", "trace ms", "passes", "rmse", "code", "p99"
+    );
+    for &n in &args.counts {
+        let mut trace = Duration::ZERO;
+        let raws: Vec<Vec<Vec<[f32; 4]>>> = baked
+            .iter()
+            .map(|q| {
+                let (raw, t) = trace_for_quality(device, queue, &mut tracer, q, n, 1);
+                trace += t;
+                raw
+            })
+            .collect();
+        for &passes in &args.passes {
+            let mut e = ErrSum::default();
+            let mut codes = Vec::new();
+            for ((q, raw), r) in baked.iter().zip(&raws).zip(&reference) {
+                e.add(&clean_for_quality(q, raw, passes), r, &mut codes);
+            }
+            println!(
+                "  {:>7} {:>9.0} {:>7} | {:>8.2}% {:>9.2} {:>9.1}",
+                n,
+                ms(trace),
+                passes,
+                100.0 * e.rel_rmse(),
+                e.mean_code(),
+                percentile(&mut codes, 0.99),
+            );
+        }
+    }
+    println!(
+        "  passes: a-trous denoise passes (0 = raw); rmse: relative to the reference \
+         radiance; code: mean |difference| in 8-bit display values; p99: 99th percentile of that"
+    );
+}
+
 /// The showcase's G-buffer and GI passes for `bake_scene_prepared`, timed, and
 /// keeping a copy of what they returned so the orchestrator's stages can be
 /// re-run on the same inputs.
@@ -637,55 +905,54 @@ fn build_pieces(t: &mut Timings) -> Vec<Piece> {
         FLOOR_ALBEDO,
         Path::Scene,
     )];
-    pieces.push(unwrapped_piece(
+    // The four heroes unwrap together, as the showcase does.
+    let torus = primitives::torus(1.9, 0.7, 64, 32);
+    let sphere = primitives::icosphere(1.5, 4);
+    let cube = primitives::cuboid(2.4, 2.4, 2.4);
+    let knot = primitives::torus(1.3, 0.5, 96, 48);
+    let mut uns = unwrap_batch(
+        &[(&torus, 0.0), (&sphere, 0.0), (&cube, 0.0), (&knot, 48.0)],
+        t,
+    )
+    .into_iter();
+    let mut next = || uns.next().expect("one unwrap per hero");
+    pieces.push(piece_from_unwrap(
         "torus",
-        &primitives::torus(1.9, 0.7, 64, 32),
+        next(),
         Mat4::from_translation(Vec3::new(0.0, 1.0, 1.1)) * Mat4::from_rotation_x(0.35),
         TORUS_ALBEDO,
         Path::Scene,
-        0.0,
-        t,
     ));
-    pieces.push(unwrapped_piece(
+    pieces.push(piece_from_unwrap(
         "icosphere",
-        &primitives::icosphere(1.5, 4),
+        next(),
         Mat4::from_translation(Vec3::new(-4.6, -1.5, 1.5)),
         SPHERE_ALBEDO,
         Path::Scene,
-        0.0,
-        t,
     ));
-    let mut cuboid = unwrapped_piece(
+    let mut cuboid = piece_from_unwrap(
         "cuboid",
-        &primitives::cuboid(2.4, 2.4, 2.4),
+        next(),
         Mat4::from_translation(Vec3::new(4.8, -1.2, 1.2)) * Mat4::from_rotation_z(0.5),
         BOX_ALBEDO,
         Path::Piece,
-        0.0,
-        t,
     );
     cuboid.directional = true;
     pieces.push(cuboid);
     // Raise the density until the fine torus spills onto a second page.
-    let knot = primitives::torus(1.3, 0.5, 96, 48);
-    let knot_xf = Mat4::from_translation(Vec3::new(0.0, -4.2, 1.35)) * Mat4::from_rotation_x(1.1);
     let mut tpu = 48.0f32;
-    let knot_piece = loop {
-        let p = unwrapped_piece(
-            "fine torus",
-            &knot,
-            knot_xf,
-            KNOT_ALBEDO,
-            Path::Piece,
-            tpu,
-            t,
-        );
-        if p.atlas_count >= 2 || tpu >= 320.0 {
-            break p;
-        }
+    let mut knot_un = next();
+    while knot_un.atlas_count < 2 && tpu < 320.0 {
         tpu *= 1.3;
-    };
-    pieces.push(knot_piece);
+        knot_un = unwrap_batch(&[(&knot, tpu)], t).remove(0);
+    }
+    pieces.push(piece_from_unwrap(
+        "fine torus",
+        knot_un,
+        Mat4::from_translation(Vec3::new(0.0, -4.2, 1.35)) * Mat4::from_rotation_x(1.1),
+        KNOT_ALBEDO,
+        Path::Piece,
+    ));
     let side = primitives::plane(14.0, 7.0);
     pieces.push(plain_piece(
         "red wall",
@@ -736,33 +1003,45 @@ fn plain_piece(
     }
 }
 
-/// A piece unwrapped with xatlas, as the showcase does it.
-fn unwrapped_piece(
+/// Unwrap several meshes at once with the showcase's options, each at its own
+/// density, results in order.
+fn unwrap_batch(meshes: &[(&MeshData, f32)], t: &mut Timings) -> Vec<UnwrapResult> {
+    let jobs: Vec<_> = meshes
+        .iter()
+        .map(|(mesh, tpu)| {
+            (
+                UnwrapInput {
+                    positions: &mesh.positions,
+                    normals: Some(&mesh.normals),
+                    indices: &mesh.indices,
+                },
+                UnwrapOptions {
+                    resolution: ATLAS,
+                    texels_per_unit: *tpu,
+                    padding: 6,
+                    ..Default::default()
+                },
+            )
+        })
+        .collect();
+    let s = Instant::now();
+    let out = unwrap_many(&jobs)
+        .into_iter()
+        .map(|r| r.expect("unwrap"))
+        .collect();
+    t.unwrap += s.elapsed();
+    t.unwraps += jobs.len() as u32;
+    out
+}
+
+/// A baked piece from an unwrap result.
+fn piece_from_unwrap(
     name: &'static str,
-    mesh: &MeshData,
+    un: UnwrapResult,
     xf: Mat4,
     albedo: [f32; 3],
     path: Path,
-    texels_per_unit: f32,
-    t: &mut Timings,
 ) -> Piece {
-    let s = Instant::now();
-    let un: UnwrapResult = unwrap(
-        &UnwrapInput {
-            positions: &mesh.positions,
-            normals: Some(&mesh.normals),
-            indices: &mesh.indices,
-        },
-        &UnwrapOptions {
-            resolution: ATLAS,
-            texels_per_unit,
-            padding: 6,
-            ..Default::default()
-        },
-    )
-    .expect("unwrap");
-    t.unwrap += s.elapsed();
-    t.unwraps += 1;
     Piece {
         name,
         pos: un.positions,
