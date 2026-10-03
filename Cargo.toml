@@ -16,7 +16,7 @@ xatlas-rs-v2 = "0.1.4"
 # The neutral LightmapData the encode stage produces: a GPU-agnostic interchange
 # type shared with the importer side. default-features off keeps the file-format
 # loaders out; only the neutral data types are needed.
-viewport-lib-io = { version = "0.3.0", default-features = false }
+viewport-lib-io = { version = "0.8", default-features = false }
 
 # The end-to-end proof example ties this crate's unwrap to viewport-lib's texel
 # G-buffer pass and GI bake solve, so it needs the renderer (a wgpu leg + the
@@ -27,7 +27,7 @@ pollster = "0.4"
 glam = "0.30"
 
 [dev-dependencies.viewport-lib]
-version = "0.21"
+version = "0.22"
 default-features = false
 features = ["wgpu27", "bake", "raytrace"]
 

@@ -13,9 +13,5 @@
 *.swp
 *.swo
 
-docs/
-settings.local.json
-CLAUDE.md
-
 # Example bake outputs.
 *.ppm
