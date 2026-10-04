@@ -372,13 +372,20 @@ fn shading_normals_decide_what_is_a_crease() {
     let split = [up, up, up, side_b, side_b, side_b];
     let (before, after) = stitched_gap(fold, Some(&split));
     assert_eq!(before, after);
-    // One smooth normal shared across the edge: stitched, even at 90 degrees.
+    // One smooth normal shared across the edge still leaves a 90 degree
+    // geometric edge alone: the faces are lit differently just inside it.
     let s = std::f32::consts::FRAC_1_SQRT_2;
     let edge = [s, 0.0, s];
     let smooth = [edge, edge, up, edge, edge, side_b];
     let (before, after) = stitched_gap(fold, Some(&smooth));
+    assert_eq!(before, after);
+    // On a shallow fold with shared normals the seam is smooth and stitched.
+    let shallow = 0.17f32;
+    let b = [shallow.sin(), 0.0, shallow.cos()];
+    let shared = [up, up, up, up, up, b];
+    let (before, after) = stitched_gap(shallow, Some(&shared));
     assert!(
         after < before * 0.5,
-        "smooth shading is stitched: {before} -> {after}"
+        "a smooth seam is stitched: {before} -> {after}"
     );
 }

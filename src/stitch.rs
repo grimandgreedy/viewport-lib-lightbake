@@ -30,9 +30,9 @@ pub struct StitchGeometry<'a> {
     pub indices: &'a [u32],
     /// Shading normal per output vertex (the unwrap's `normals`), if known. A
     /// seam whose two sides carry different normals at either end is a hard
-    /// edge, where the lighting really does differ, and is left alone. Without
-    /// normals, a seam is left alone where the faces on its two sides meet at
-    /// more than [`StitchParams::crease_angle`].
+    /// edge, where the lighting really does differ, and is left alone. A seam
+    /// where the faces on its two sides meet at more than
+    /// [`StitchParams::crease_angle`] is left alone too, normals or not.
     pub normals: Option<&'a [[f32; 3]]>,
 }
 
@@ -61,9 +61,9 @@ pub struct StitchParams {
     /// fully converged result. 0 runs to `iterations` (or to an absolute floor
     /// near float precision).
     pub tolerance: f32,
-    /// Without [`StitchGeometry::normals`], seams whose two faces meet at more
-    /// than this angle (radians) are treated as hard edges and not stitched.
-    /// The default is about 35 degrees.
+    /// Seams whose two faces meet at more than this angle (radians) are
+    /// treated as hard edges and not stitched, even where smooth shading
+    /// normals run across them. The default is about 35 degrees.
     pub crease_angle: f32,
 }
 
@@ -150,14 +150,10 @@ pub fn stitch_with_stats(
     //    the same welded edge shows up at a second UV location. So a welded edge
     //    with more than one distinct UV pair is a seam.
     use std::collections::HashMap;
-    // Shading normals must match to within rounding; face normals within the
-    // crease angle.
-    let same_normal = if geom.normals.is_some() {
-        0.9995
-    } else {
-        params.crease_angle.cos()
-    };
-    // key: (min vkey, max vkey) -> one side per triangle edge: UV and normal at
+    // Face normals must agree within the crease angle (and shading normals,
+    // when given, to within rounding: see `Side::crease`).
+    let same_face = params.crease_angle.cos();
+    // key: (min vkey, max vkey) -> one side per triangle edge: UV and shading normal at
     // the min-key end, then at the max-key end.
     let mut edges: HashMap<(u64, u64), Vec<Side>> = HashMap::new();
     for tri in geom.indices.chunks_exact(3) {
@@ -169,7 +165,7 @@ pub fn stitch_with_stats(
             continue;
         }
         let face = face_normal(geom.positions, tri);
-        let normal = |v: usize| geom.normals.map_or(face, |n| unit(n[v]));
+        let shading = |v: usize| geom.normals.map(|n| unit(n[v]));
         for e in 0..3 {
             let ia = tri[e] as usize;
             let ib = tri[(e + 1) % 3] as usize;
@@ -184,7 +180,8 @@ pub fn stitch_with_stats(
             };
             edges.entry((lo, hi)).or_default().push(Side {
                 uv: (geom.uv1[a], geom.uv1[b]),
-                normal: (normal(a), normal(b)),
+                face,
+                shading: (shading(a), shading(b)),
             });
         }
     }
@@ -214,7 +211,7 @@ pub fn stitch_with_stats(
         }
         // Pair the first two sides (a manifold seam has exactly two). A hard
         // edge keeps its step: the two faces are lit differently.
-        if distinct[0].crease(distinct[1], same_normal) {
+        if distinct[0].crease(distinct[1], same_face) {
             continue;
         }
         let (a, b) = (distinct[0].uv, distinct[1].uv);
@@ -671,22 +668,30 @@ fn bilinear_tap(
     Some(taps)
 }
 
-/// One triangle's view of a welded edge: UV and normal at the lower-key end,
-/// then at the higher-key end.
+/// One triangle's view of a welded edge: UV and shading normal at the
+/// lower-key end, then at the higher-key end, and the triangle's face normal.
 struct Side {
     uv: ([f32; 2], [f32; 2]),
-    normal: ([f32; 3], [f32; 3]),
+    face: [f32; 3],
+    shading: (Option<[f32; 3]>, Option<[f32; 3]>),
 }
 
 impl Side {
-    /// Whether this side and `other` meet at a hard edge: their normals at
-    /// either end have a cosine below `same`.
-    fn crease(&self, other: &Side, same: f32) -> bool {
+    /// Whether this side and `other` meet at a hard edge: the face normals'
+    /// cosine is below `same_face`, or the shading normals differ at either end.
+    fn crease(&self, other: &Side, same_face: f32) -> bool {
         let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
         // A zero normal (a triangle with no area) says nothing either way.
-        let differ =
-            |a: [f32; 3], b: [f32; 3]| dot(a, a) > 0.5 && dot(b, b) > 0.5 && dot(a, b) < same;
-        differ(self.normal.0, other.normal.0) || differ(self.normal.1, other.normal.1)
+        let differ = |a: [f32; 3], b: [f32; 3], same: f32| {
+            dot(a, a) > 0.5 && dot(b, b) > 0.5 && dot(a, b) < same
+        };
+        let shading = |a: Option<[f32; 3]>, b: Option<[f32; 3]>| match (a, b) {
+            (Some(a), Some(b)) => differ(a, b, 0.9995),
+            _ => false,
+        };
+        differ(self.face, other.face, same_face)
+            || shading(self.shading.0, other.shading.0)
+            || shading(self.shading.1, other.shading.1)
     }
 }
 
