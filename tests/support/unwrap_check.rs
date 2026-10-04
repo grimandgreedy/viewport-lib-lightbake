@@ -86,7 +86,26 @@ pub fn cases() -> Vec<Case> {
     for o in fixture::scene_objects() {
         out.push(Case::from_mesh(o.name, o.mesh));
     }
+    out.extend(complex_cases());
     out
+}
+
+/// Harder meshes than the primitives: irregular, wavy, knotted, holed,
+/// non-orientable and faceted surfaces, generated from fixed seeds.
+pub fn complex_cases() -> Vec<Case> {
+    vec![
+        Case::from_mesh("wavy sheet", wavy_sheet(64)),
+        Case::from_mesh("blob", blob()),
+        Case::from_mesh("bumpy torus", bumpy_torus(96, 32)),
+        Case::from_mesh("trefoil knot", trefoil_knot(192, 16)),
+        Case::from_mesh("rock", rock(7)),
+        Case::from_mesh("terrain", jittered_terrain(48, 0.2, 3)),
+        Case::from_mesh("folded terrain", jittered_terrain(48, 0.4, 3)),
+        Case::from_mesh("holey sphere", holey_sphere(11)),
+        mobius_strip(128, 4),
+        gear(24),
+        Case::from_mesh("twisted bar", twisted_bar(48)),
+    ]
 }
 
 /// Option sets every case is checked under: the default sizing, the
@@ -127,7 +146,8 @@ pub fn option_sets(case: &Case) -> Vec<(&'static str, UnwrapOptions)> {
 /// Comparison numbers for one unwrap.
 #[derive(Clone, Debug, Default)]
 pub struct Metrics {
-    /// Charts found in the output (connected runs of shared output vertices).
+    /// Charts found in the output (triangles joined through shared points with
+    /// equal UVs).
     pub charts: u32,
     pub pages: u32,
     pub width: u32,
@@ -268,7 +288,7 @@ pub fn check(case: &Case, opts: &UnwrapOptions, r: &UnwrapResult) -> Report {
         };
     }
 
-    let chart = charts_of(&tris, n_out);
+    let chart = charts_of(r, &tris);
     m.charts = chart.iter().copied().max().map_or(0, |c| c + 1);
 
     let (w, h) = (r.width as f32, r.height as f32);
@@ -452,8 +472,11 @@ pub const ROW_HEADER: &str = "charts pg      atlas     seam   fill stretch sprea
 
 // ---- checks ----
 
-/// Chart id per triangle: triangles sharing an output vertex are one chart.
-fn charts_of(tris: &[[usize; 3]], n_out: usize) -> Vec<u32> {
+/// Chart id per triangle: triangles that meet at a point with the same UV on
+/// the same page are one chart (sharing an output vertex is the usual case, but
+/// a mesh with split vertices can meet at equal positions and UVs instead).
+fn charts_of(r: &UnwrapResult, tris: &[[usize; 3]]) -> Vec<u32> {
+    let n_out = r.positions.len();
     let mut parent: Vec<usize> = (0..n_out).collect();
     fn find(p: &mut [usize], mut x: usize) -> usize {
         while p[x] != x {
@@ -461,6 +484,19 @@ fn charts_of(tris: &[[usize; 3]], n_out: usize) -> Vec<u32> {
             x = p[x];
         }
         x
+    }
+    let mut same_point: HashMap<([u32; 3], [u32; 2], u32), usize> = HashMap::new();
+    for v in 0..n_out {
+        let p = r.positions[v];
+        let uv = r.uv1[v];
+        let key = (
+            [p[0].to_bits(), p[1].to_bits(), p[2].to_bits()],
+            [uv[0].to_bits(), uv[1].to_bits()],
+            r.atlas_index[v],
+        );
+        let first = *same_point.entry(key).or_insert(v);
+        let (a, b) = (find(&mut parent, first), find(&mut parent, v));
+        parent[b] = a;
     }
     for t in tris {
         let a = find(&mut parent, t[0]);
@@ -895,6 +931,349 @@ fn thin_strip() -> Case {
         i.extend_from_slice(&[a, a + 2, a + 3, a, a + 3, a + 1]);
     }
     Case::bare("thin strip", p, i)
+}
+
+/// Small deterministic generator for the irregular meshes.
+struct Lcg(u64);
+
+impl Lcg {
+    /// Uniform in `[0, 1)`.
+    fn next(&mut self) -> f32 {
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (self.0 >> 40) as f32 / (1u64 << 24) as f32
+    }
+
+    /// Uniform in `[-1, 1)`.
+    fn signed(&mut self) -> f32 {
+        self.next() * 2.0 - 1.0
+    }
+}
+
+fn mesh_with_smooth_normals(positions: Vec<[f32; 3]>, indices: Vec<u32>) -> Mesh {
+    let normals = smooth_normals(&positions, &indices);
+    Mesh {
+        positions,
+        normals,
+        indices,
+    }
+}
+
+/// Quads of a `cols` x `rows` vertex grid, two triangles each.
+fn grid_indices(cols: u32, rows: u32) -> Vec<u32> {
+    let mut idx = Vec::new();
+    for j in 0..rows - 1 {
+        for i in 0..cols - 1 {
+            let a = j * cols + i;
+            idx.extend_from_slice(&[a, a + 1, a + cols + 1, a, a + cols + 1, a + cols]);
+        }
+    }
+    idx
+}
+
+/// A 4 x 4 sheet of `n` x `n` cells under three crossing waves: saddles and
+/// ridges everywhere, curved in both directions.
+fn wavy_sheet(n: u32) -> Mesh {
+    let mut p = Vec::new();
+    for j in 0..=n {
+        for i in 0..=n {
+            let (x, y) = (
+                i as f32 / n as f32 * 4.0 - 2.0,
+                j as f32 / n as f32 * 4.0 - 2.0,
+            );
+            let z = 0.35 * (2.1 * x).sin() * (1.7 * y).cos()
+                + 0.15 * (5.3 * x + 3.1 * y).sin()
+                + 0.08 * (9.0 * y - 4.0 * x).cos();
+            p.push([x, y, z]);
+        }
+    }
+    mesh_with_smooth_normals(p, grid_indices(n + 1, n + 1))
+}
+
+/// An icosphere pushed in and out by overlapping waves: an organic shape with
+/// no symmetry for the charts to follow.
+fn blob() -> Mesh {
+    let base = fixture::icosphere(1.0, 4);
+    let p = base
+        .positions
+        .iter()
+        .map(|&d| {
+            let r = 1.0
+                + 0.25 * (3.0 * d[0]).sin() * (2.0 * d[1] + 1.0).sin()
+                + 0.15 * (5.0 * d[2] + 2.0 * d[0]).sin()
+                + 0.08 * (9.0 * d[0] - 7.0 * d[1] + 3.0 * d[2]).sin();
+            scale3(d, r)
+        })
+        .collect();
+    mesh_with_smooth_normals(p, base.indices)
+}
+
+/// A torus whose tube swells and pinches as it goes round.
+fn bumpy_torus(nu: u32, nv: u32) -> Mesh {
+    use std::f32::consts::TAU;
+    let mut p = Vec::new();
+    for i in 0..nu {
+        let u = i as f32 / nu as f32 * TAU;
+        for j in 0..nv {
+            let v = j as f32 / nv as f32 * TAU;
+            let minor = 0.4 * (1.0 + 0.3 * (5.0 * u).sin() * (3.0 * v).cos());
+            let r = 1.2 + minor * v.cos();
+            p.push([r * u.cos(), r * u.sin(), minor * v.sin()]);
+        }
+    }
+    let mut idx = Vec::new();
+    for i in 0..nu {
+        for j in 0..nv {
+            let at = |a: u32, b: u32| (a % nu) * nv + (b % nv);
+            let (a, b, c, d) = (at(i, j), at(i + 1, j), at(i + 1, j + 1), at(i, j + 1));
+            idx.extend_from_slice(&[a, b, c, a, c, d]);
+        }
+    }
+    mesh_with_smooth_normals(p, idx)
+}
+
+/// A tube around a trefoil knot: long, winding, and passing close to itself.
+fn trefoil_knot(segments: u32, sides: u32) -> Mesh {
+    use std::f32::consts::TAU;
+    let curve = |t: f32| {
+        [
+            t.sin() + 2.0 * (2.0 * t).sin(),
+            t.cos() - 2.0 * (2.0 * t).cos(),
+            -(3.0 * t).sin(),
+        ]
+    };
+    let mut p = Vec::new();
+    for s in 0..segments {
+        let t = s as f32 / segments as f32 * TAU;
+        let c = curve(t);
+        let ahead = curve(t + 1e-3);
+        let tangent = normalise3(sub3(ahead, c));
+        // A frame from the tangent and the z axis: the knot never runs along z,
+        // and the frame closes up because it depends only on `t`.
+        let n = normalise3(cross3(tangent, [0.0, 0.0, 1.0]));
+        let b = cross3(tangent, n);
+        for k in 0..sides {
+            let a = k as f32 / sides as f32 * TAU;
+            let off = add3(scale3(n, 0.4 * a.cos()), scale3(b, 0.4 * a.sin()));
+            p.push(add3(c, off));
+        }
+    }
+    let mut idx = Vec::new();
+    for s in 0..segments {
+        for k in 0..sides {
+            let at = |a: u32, b: u32| (a % segments) * sides + (b % sides);
+            let (a, b, c, d) = (at(s, k), at(s + 1, k), at(s + 1, k + 1), at(s, k + 1));
+            idx.extend_from_slice(&[a, b, c, a, c, d]);
+        }
+    }
+    mesh_with_smooth_normals(p, idx)
+}
+
+/// A low-poly rock: an icosphere with jittered corners and a flat normal per
+/// face, so every edge is a normal seam.
+fn rock(seed: u64) -> Mesh {
+    let base = fixture::icosphere(1.0, 2);
+    let mut rng = Lcg(seed);
+    let corners: Vec<[f32; 3]> = base
+        .positions
+        .iter()
+        .map(|&d| {
+            let r = 0.75 + 0.5 * rng.next();
+            let j = [rng.signed() * 0.1, rng.signed() * 0.1, rng.signed() * 0.1];
+            add3(scale3(d, r), j)
+        })
+        .collect();
+    let mut positions = Vec::new();
+    let mut normals = Vec::new();
+    let mut indices = Vec::new();
+    for t in base.indices.chunks_exact(3) {
+        let (a, b, c) = (
+            corners[t[0] as usize],
+            corners[t[1] as usize],
+            corners[t[2] as usize],
+        );
+        let n = normalise3(cross3(sub3(b, a), sub3(c, a)));
+        for q in [a, b, c] {
+            indices.push(positions.len() as u32);
+            positions.push(q);
+            normals.push(n);
+        }
+    }
+    Mesh {
+        positions,
+        normals,
+        indices,
+    }
+}
+
+/// Irregular terrain: jittered vertices, a random diagonal per cell, rolling
+/// hills and a near-vertical cliff across the middle. Each vertex moves up to
+/// `jitter` cells; at 0.4 a few triangles turn over, so the surface folds onto
+/// itself in places, as a badly built mesh can.
+fn jittered_terrain(n: u32, jitter: f32, seed: u64) -> Mesh {
+    let mut rng = Lcg(seed);
+    let cell = 6.0 / n as f32;
+    let mut p = Vec::new();
+    for j in 0..=n {
+        for i in 0..=n {
+            let interior = i > 0 && j > 0 && i < n && j < n;
+            let jit = if interior { jitter * cell } else { 0.0 };
+            let x = i as f32 * cell - 3.0 + rng.signed() * jit;
+            let y = j as f32 * cell - 3.0 + rng.signed() * jit;
+            let hills = 0.3 * (1.3 * x).sin() * (0.9 * y).cos() + 0.12 * (3.1 * x + 2.3 * y).sin();
+            let cliff = 0.9 / (1.0 + (-(x - 0.4 * y) * 12.0).exp());
+            p.push([x, y, hills + cliff]);
+        }
+    }
+    let cols = n + 1;
+    let mut idx = Vec::new();
+    for j in 0..n {
+        for i in 0..n {
+            let a = j * cols + i;
+            let (b, c, d) = (a + 1, a + cols + 1, a + cols);
+            if rng.next() < 0.5 {
+                idx.extend_from_slice(&[a, b, c, a, c, d]);
+            } else {
+                idx.extend_from_slice(&[a, b, d, b, c, d]);
+            }
+        }
+    }
+    mesh_with_smooth_normals(p, idx)
+}
+
+/// A sphere with a dozen round holes punched in it: many separate boundaries.
+fn holey_sphere(seed: u64) -> Mesh {
+    let m = uv_sphere(1.0, 48, 24);
+    let mut rng = Lcg(seed);
+    let holes: Vec<([f32; 3], f32)> = (0..12)
+        .map(|_| {
+            let d = normalise3([rng.signed(), rng.signed(), rng.signed()]);
+            (d, 0.85 + 0.1 * rng.next())
+        })
+        .collect();
+    let mut idx = Vec::new();
+    for t in m.indices.chunks_exact(3) {
+        let c = normalise3(add3(
+            add3(m.positions[t[0] as usize], m.positions[t[1] as usize]),
+            m.positions[t[2] as usize],
+        ));
+        if holes.iter().all(|(d, cos)| dot3(c, *d) < *cos) {
+            idx.extend_from_slice(t);
+        }
+    }
+    Mesh {
+        positions: m.positions,
+        normals: m.normals,
+        indices: idx,
+    }
+}
+
+/// A Mobius strip: one side, so no chart can be wound the same way all round.
+fn mobius_strip(segments: u32, across: u32) -> Case {
+    use std::f32::consts::TAU;
+    let mut p = Vec::new();
+    for s in 0..segments {
+        let t = s as f32 / segments as f32 * TAU;
+        for k in 0..=across {
+            let w = (k as f32 / across as f32 - 0.5) * 0.8;
+            let r = 1.5 + w * (t / 2.0).cos();
+            p.push([r * t.cos(), r * t.sin(), w * (t / 2.0).sin()]);
+        }
+    }
+    let row = across + 1;
+    let mut idx = Vec::new();
+    for s in 0..segments {
+        for k in 0..across {
+            let a = s * row + k;
+            let (b, c, d) = if s + 1 < segments {
+                (a + 1, a + row + 1, a + row)
+            } else {
+                // The last row joins the first turned over.
+                (a + 1, across - k - 1, across - k)
+            };
+            idx.extend_from_slice(&[a, b, c, a, c, d]);
+        }
+    }
+    Case::bare("mobius strip", p, idx)
+}
+
+/// A gear: a toothed outline extruded, on shared corners, with the caps fanned
+/// from the centre. Many small planar faces meeting at right angles.
+fn gear(teeth: u32) -> Case {
+    use std::f32::consts::TAU;
+    let mut outline = Vec::new();
+    for t in 0..teeth {
+        let a = t as f32 / teeth as f32 * TAU;
+        let step = TAU / teeth as f32;
+        for (f, r) in [(0.0, 1.0), (0.2, 1.25), (0.45, 1.25), (0.65, 1.0)] {
+            let b = a + f * step;
+            outline.push([r * b.cos(), r * b.sin()]);
+        }
+    }
+    let n = outline.len() as u32;
+    let mut p = Vec::new();
+    for z in [0.0f32, 0.3] {
+        for o in &outline {
+            p.push([o[0], o[1], z]);
+        }
+    }
+    p.push([0.0, 0.0, 0.0]);
+    p.push([0.0, 0.0, 0.3]);
+    let (bot, top) = (2 * n, 2 * n + 1);
+    let mut idx = Vec::new();
+    for k in 0..n {
+        let m = (k + 1) % n;
+        idx.extend_from_slice(&[k, m, m + n, k, m + n, k + n]);
+        idx.extend_from_slice(&[bot, m, k]);
+        idx.extend_from_slice(&[top, k + n, m + n]);
+    }
+    Case::bare("gear", p, idx)
+}
+
+/// A square bar twisted a half turn along its length, with smooth normals
+/// within each side and hard edges between sides.
+fn twisted_bar(segments: u32) -> Mesh {
+    use std::f32::consts::PI;
+    let corners = [[-0.3f32, -0.3], [0.3, -0.3], [0.3, 0.3], [-0.3, 0.3]];
+    let mut positions = Vec::new();
+    let mut indices = Vec::new();
+    // Each side gets its own vertices so the edges between sides stay hard.
+    for side in 0..4 {
+        let (a, b) = (corners[side], corners[(side + 1) % 4]);
+        let base = positions.len() as u32;
+        for s in 0..=segments {
+            let t = s as f32 / segments as f32;
+            let (sn, cs) = (t * PI).sin_cos();
+            let turn = |q: [f32; 2]| [q[0] * cs - q[1] * sn, q[0] * sn + q[1] * cs, t * 4.0];
+            positions.push(turn(a));
+            positions.push(turn(b));
+        }
+        for s in 0..segments {
+            let a0 = base + 2 * s;
+            indices.extend_from_slice(&[a0, a0 + 1, a0 + 3, a0, a0 + 3, a0 + 2]);
+        }
+    }
+    let normals = smooth_normals(&positions, &indices);
+    Mesh {
+        positions,
+        normals,
+        indices,
+    }
+}
+
+fn add3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+fn normalise3(a: [f32; 3]) -> [f32; 3] {
+    let l = len3(a);
+    if l > 0.0 {
+        scale3(a, 1.0 / l)
+    } else {
+        [0.0, 0.0, 1.0]
+    }
 }
 
 fn smooth_normals(positions: &[[f32; 3]], indices: &[u32]) -> Vec<[f32; 3]> {
