@@ -46,6 +46,11 @@ name = "showcase"
 harness = false
 required-features = ["gpu-bench"]
 
+[[bench]]
+name = "unwrap_accuracy"
+harness = false
+required-features = ["gpu-bench"]
+
 [features]
 # Builds the GPU showcase bench. Enables nothing in the library.
 gpu-bench = []
