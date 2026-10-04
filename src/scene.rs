@@ -647,20 +647,24 @@ enum JobGpu {
 /// the stepping thread where there are no threads ([`crate::threads`] is 1).
 /// When a couple of cleanups per worker are already waiting, the job stops
 /// starting GPU passes until they drain, so a fast GPU cannot fill memory with
-/// queued results. The result is the one [`bake_scene_prepared`]
-/// gives for the same objects and passes. The job owns copies of the objects;
-/// dropping it abandons the bake.
+/// queued results. The atlas layout is fixed when the job is created (every
+/// object's atlas size is known then), so [`placements`](Self::placements) can
+/// be bound before the bake finishes, and each object is copied into its
+/// rectangle as soon as its cleanup lands rather than held until the end. The
+/// result is the one [`bake_scene_prepared`] gives for the same objects and
+/// passes. The job owns copies of the objects; dropping it abandons the bake.
 pub struct SceneBakeJob {
     objects: Vec<std::sync::Arc<JobObject>>,
     denoise: bool,
-    page_size: u32,
-    padding: u32,
+    /// Where each object lands, fixed up front from the objects' atlas sizes.
+    layout: crate::SceneAtlasLayout,
+    /// The shared page array, filled object by object as cleanups land.
+    atlas: Vec<f32>,
     /// The next object whose GPU passes have not started.
     next: usize,
     gpu: JobGpu,
     traced: usize,
-    cleaned: Vec<Option<Cleaned>>,
-    /// Which objects are baked; `cleaned` is emptied by the pack.
+    /// Which objects are baked (copied into the atlas).
     baked: Vec<bool>,
     cleaned_count: usize,
     tx: std::sync::mpsc::Sender<(usize, Cleaned)>,
@@ -720,6 +724,17 @@ impl SceneBakeJob {
     /// A bake of `objects` with `opts`; nothing runs until the first step.
     pub fn new(objects: &[PreparedObject<'_>], opts: &SceneBakeOptions) -> Self {
         let (tx, rx) = std::sync::mpsc::channel();
+        let items: Vec<SceneAtlasItem> = objects
+            .iter()
+            .map(|o| SceneAtlasItem {
+                width: o.width,
+                height: o.height,
+            })
+            .collect();
+        let layout = pack_scene_atlas(&items, opts.page_size, opts.padding);
+        let page = layout.page_size as usize;
+        // Zero-filled, so the OS hands pages over only as objects are written.
+        let atlas = vec![0.0f32; page * page * 4 * layout.layers as usize];
         SceneBakeJob {
             objects: objects
                 .iter()
@@ -736,12 +751,11 @@ impl SceneBakeJob {
                 })
                 .collect(),
             denoise: opts.denoise,
-            page_size: opts.page_size,
-            padding: opts.padding,
+            layout,
+            atlas,
             next: 0,
             gpu: JobGpu::Idle,
             traced: 0,
-            cleaned: (0..objects.len()).map(|_| None).collect(),
             baked: vec![false; objects.len()],
             cleaned_count: 0,
             tx,
@@ -777,6 +791,24 @@ impl SceneBakeJob {
     /// Objects whose cleanup has finished too.
     pub fn objects_baked(&self) -> usize {
         self.cleaned_count
+    }
+
+    /// Where each object lands in the shared atlas, in input order. Fixed when
+    /// the job is created, so objects can be bound with `set_scene_lightmap`
+    /// before the bake finishes; the finished [`PreparedSceneBake`] carries the
+    /// same placements.
+    pub fn placements(&self) -> &[ScenePlacement] {
+        &self.layout.placements
+    }
+
+    /// Width and height of each atlas page, in texels.
+    pub fn page_size(&self) -> u32 {
+        self.layout.page_size
+    }
+
+    /// Number of atlas pages (array layers).
+    pub fn layers(&self) -> u32 {
+        self.layout.layers
     }
 
     /// Advance as far as possible without waiting. Returns the packed atlas
@@ -877,39 +909,32 @@ impl SceneBakeJob {
             .expect("cleanup workers outlive the job's queue");
     }
 
+    /// Copy a cleaned object into its rectangle and let its atlas go.
     fn store(&mut self, i: usize, cleaned: Cleaned) {
-        if !self.baked[i] {
-            self.baked[i] = true;
-            self.cleaned_count += 1;
+        if self.baked[i] {
+            return;
         }
-        self.cleaned[i] = Some(cleaned);
+        let (w, h, radiance) = cleaned;
+        let page = self.layout.page_size;
+        blit_object(
+            &mut self.atlas,
+            page,
+            &self.layout.placements[i],
+            w,
+            h,
+            &radiance,
+        );
+        self.baked[i] = true;
+        self.cleaned_count += 1;
     }
 
-    /// Pack every object's atlas into shared pages and blit each in.
+    /// Hand over the filled atlas and its layout.
     fn pack(&mut self) -> PreparedSceneBake {
-        let baked: Vec<Cleaned> = self
-            .cleaned
-            .iter_mut()
-            .map(|c| c.take().expect("every object is cleaned before packing"))
-            .collect();
-        let items: Vec<SceneAtlasItem> = baked
-            .iter()
-            .map(|&(w, h, _)| SceneAtlasItem {
-                width: w,
-                height: h,
-            })
-            .collect();
-        let layout = pack_scene_atlas(&items, self.page_size, self.padding);
-        let page = layout.page_size;
-        let mut atlas = vec![0.0f32; (page * page) as usize * 4 * layout.layers as usize];
-        for (b, pl) in baked.iter().zip(layout.placements.iter()) {
-            blit_object(&mut atlas, page, pl, b.0, b.1, &b.2);
-        }
         PreparedSceneBake {
-            page_size: page,
-            layers: layout.layers,
-            radiance: atlas,
-            placements: layout.placements,
+            page_size: self.layout.page_size,
+            layers: self.layout.layers,
+            radiance: std::mem::take(&mut self.atlas),
+            placements: self.layout.placements.clone(),
         }
     }
 }
@@ -1460,5 +1485,53 @@ mod tests {
         drop(job);
         // The cleanup thread finishes into a closed channel; give it the time.
         std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+
+    #[test]
+    fn job_placements_are_known_before_the_bake() {
+        let (p, n, uv, i) = prepared_quad();
+        let objects: Vec<PreparedObject> = [(64, 64), (32, 48), (96, 16)]
+            .iter()
+            .map(|&(w, h)| PreparedObject {
+                positions: &p,
+                normals: &n,
+                uv1: &uv,
+                indices: &i,
+                width: w,
+                height: h,
+                model: glam_identity(),
+            })
+            .collect();
+        let opts = SceneBakeOptions {
+            page_size: 128,
+            ..Default::default()
+        };
+        let mut job = SceneBakeJob::new(&objects, &opts);
+        let early = job.placements().to_vec();
+        let (page, layers) = (job.page_size(), job.layers());
+        assert_eq!(early.len(), objects.len());
+        let mut passes = SlowPasses {
+            inner: MockPasses { next: 1.0 },
+            gbuffer: None,
+            gi: None,
+            polls: 0,
+        };
+        let bake = loop {
+            if let Some(b) = job.step(&mut passes) {
+                break b;
+            }
+        };
+        assert_eq!(bake.placements, early);
+        assert_eq!((bake.page_size, bake.layers), (page, layers));
+        // Each object's rectangle holds its own constant radiance (the mock
+        // solve bakes object k at k + 1), so every object was copied in.
+        for (k, pl) in bake.placements.iter().enumerate() {
+            let at = |x: u32, y: u32| {
+                let t = ((pl.layer * page * page) + (pl.y + y) * page + (pl.x + x)) as usize * 4;
+                bake.radiance[t]
+            };
+            assert!((at(0, 0) - (k as f32 + 1.0)).abs() < 1e-4, "object {k}");
+            assert!((at(pl.width - 1, pl.height - 1) - (k as f32 + 1.0)).abs() < 1e-4);
+        }
     }
 }

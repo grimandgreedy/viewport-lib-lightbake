@@ -24,6 +24,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   its own while the next object's GPU passes run. The result is the one
   `bake_scene_prepared` gives, which is now built on the job; its `Baked`
   reports still arrive in object order.
+- `SceneBakeJob::placements`, `page_size` and `layers`: the atlas layout is
+  fixed when the job is created, so objects can be bound before the bake
+  finishes.
 - `scene`: incremental re-bake (`rebake_scene_prepared`,
   `rebake_scene_prepared_with_progress`). Given a prior `PreparedSceneBake` and
   the same objects, re-solve only the objects named in `changed` and blit their
@@ -92,6 +95,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   now 2.3% off; at 16 samples it is 2.5% off, so bakes can use about a quarter
   of the samples. This changes every denoised lightmap. Set `colour_sigma` to
   `0.0` for the old filter. Denoise takes about 50% longer.
+
+- `SceneBakeJob` copies each object into the shared atlas as its cleanup
+  finishes and drops the object's own atlas, instead of holding every object
+  until the end and packing then. At 3000 small objects (about 100 Mtexel) this
+  cuts peak memory by about a third, with the same output and time.
 
 ### Fixed
 - `stitch` no longer treats a triangle whose corners share one UV point as a
