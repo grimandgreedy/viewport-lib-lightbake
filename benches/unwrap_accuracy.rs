@@ -451,6 +451,7 @@ fn measure(
                 positions: &un.positions,
                 uv1: &un.uv1,
                 indices: &un.indices,
+                normals: Some(&un.normals),
             },
             &StitchParams::default(),
         );

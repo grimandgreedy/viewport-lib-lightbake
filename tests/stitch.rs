@@ -84,6 +84,7 @@ fn stitch_reduces_seam_gap() {
             positions: &g.positions,
             uv1: &g.uv1,
             indices: &g.indices,
+            normals: None,
         },
         &StitchParams::default(),
     );
@@ -135,6 +136,7 @@ fn stitch_matches_across_a_periodic_wrap() {
             positions: &g.positions,
             uv1: &g.uv1,
             indices: &g.indices,
+            normals: None,
         },
         &StitchParams::default(),
     );
@@ -165,6 +167,7 @@ fn single_chart_is_unchanged() {
             positions: &positions,
             uv1: &uv1,
             indices: &indices,
+            normals: None,
         },
         &StitchParams::default(),
     );
@@ -196,6 +199,7 @@ fn a_triangle_collapsed_to_one_uv_is_not_a_seam() {
         positions: &positions,
         uv1: &uv1,
         indices: &indices,
+        normals: None,
     };
     let (out, stats) = stitch_with_stats(&atlas, w, h, &geom, &StitchParams::default());
     assert_eq!(stats.seam_rows, 0);
@@ -226,6 +230,7 @@ fn default_stitch_matches_a_converged_solve() {
         positions: &un.positions,
         uv1: &un.uv1,
         indices: &un.indices,
+        normals: None,
     };
 
     let converged_params = StitchParams {
@@ -283,6 +288,7 @@ fn results_do_not_depend_on_the_thread_count() {
         positions: &un.positions,
         uv1: &un.uv1,
         indices: &un.indices,
+        normals: None,
     };
     let run = |threads: usize| {
         viewport_lib_lightbake::set_threads(threads);
@@ -301,4 +307,78 @@ fn results_do_not_depend_on_the_thread_count() {
     let many = run(0);
     viewport_lib_lightbake::set_threads(0);
     assert!(one == many, "results changed with the thread count");
+}
+
+/// The two charts of `two_charts`, but as real triangles: chart A lies in the
+/// XY plane and chart B is folded up from their shared edge by `fold` radians.
+fn folded(
+    fold: f32,
+) -> (
+    Vec<[f32; 4]>,
+    u32,
+    u32,
+    Vec<[f32; 3]>,
+    Vec<[f32; 2]>,
+    Vec<u32>,
+) {
+    let (atlas, w, h, g) = two_charts(1.0, 3.0);
+    let (uw, uh) = (w as f32, h as f32);
+    let (top, bot) = ([0.0, 1.0, 0.0], [0.0, 0.0, 0.0]);
+    let apex_b = [0.6 * fold.cos(), 0.5, 0.6 * fold.sin()];
+    let positions = vec![top, bot, [-0.6, 0.5, 0.0], top, bot, apex_b];
+    let uv1 = vec![
+        g.uv1[0],
+        g.uv1[1],
+        [4.5 / uw, 5.0 / uh],
+        g.uv1[2],
+        g.uv1[3],
+        [16.5 / uw, 5.0 / uh],
+    ];
+    (atlas, w, h, positions, uv1, vec![0, 1, 2, 3, 5, 4])
+}
+
+fn stitched_gap(fold: f32, normals: Option<&[[f32; 3]]>) -> (f32, f32) {
+    let (atlas, w, h, positions, uv1, indices) = folded(fold);
+    let geom = StitchGeometry {
+        positions: &positions,
+        uv1: &uv1,
+        indices: &indices,
+        normals,
+    };
+    let out = stitch(&atlas, w, h, &geom, &StitchParams::default());
+    (seam_gap(&atlas, w), seam_gap(&out, w))
+}
+
+#[test]
+fn a_hard_crease_is_not_stitched() {
+    let right_angle = std::f32::consts::FRAC_PI_2;
+    // No normals: the faces meet at 90 degrees, past the crease angle.
+    let (before, after) = stitched_gap(right_angle, None);
+    assert_eq!(before, after, "a 90 degree edge keeps its step");
+    // A shallow fold is a smooth seam.
+    let (before, after) = stitched_gap(0.17, None);
+    assert!(
+        after < before * 0.5,
+        "a 10 degree fold is stitched: {before} -> {after}"
+    );
+}
+
+#[test]
+fn shading_normals_decide_what_is_a_crease() {
+    let fold = std::f32::consts::FRAC_PI_2;
+    let up = [0.0, 0.0, 1.0];
+    let side_b = [fold.sin(), 0.0, -fold.cos()];
+    // Split normals across the edge: a hard edge, left alone.
+    let split = [up, up, up, side_b, side_b, side_b];
+    let (before, after) = stitched_gap(fold, Some(&split));
+    assert_eq!(before, after);
+    // One smooth normal shared across the edge: stitched, even at 90 degrees.
+    let s = std::f32::consts::FRAC_1_SQRT_2;
+    let edge = [s, 0.0, s];
+    let smooth = [edge, edge, up, edge, edge, side_b];
+    let (before, after) = stitched_gap(fold, Some(&smooth));
+    assert!(
+        after < before * 0.5,
+        "smooth shading is stitched: {before} -> {after}"
+    );
 }

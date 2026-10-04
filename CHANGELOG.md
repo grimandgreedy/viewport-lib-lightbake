@@ -102,6 +102,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   cuts peak memory by about a third, with the same output and time.
 
 ### Fixed
+- `stitch` no longer stitches across hard edges. It pulled the two sides of
+  every seam together, including box edges, cylinder rims and flat-shaded
+  facets, where the lighting really differs, and spread the error into the
+  faces: against traced ground truth a split-normal cube baked 13% off (p99 32
+  display codes) and is now on the noise floor. `StitchGeometry` has a new
+  `normals` field (the unwrap's normals): a seam whose sides carry different
+  shading normals is left alone. Without normals, `StitchParams::crease_angle`
+  (default about 35 degrees) decides from the face normals. Struct literals of
+  `StitchGeometry` need the new field; the scene bake passes its normals.
 - `stitch` no longer treats a triangle whose corners share one UV point as a
   side of a seam. Such a triangle tied the chart edge next to it to the texel
   under that point.

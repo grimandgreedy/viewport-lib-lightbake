@@ -189,6 +189,7 @@ fn main() {
             positions: &un.positions,
             uv1: &un.uv1,
             indices: &un.indices,
+            normals: Some(&un.normals),
         };
         let (t_stitch, (stitched, stats)) = best(args.repeat, || {
             stitch_with_stats(&denoised, w, h, &geom, &StitchParams::default())

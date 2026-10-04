@@ -339,6 +339,7 @@ fn main() {
                     positions: o.positions,
                     uv1: o.uv1,
                     indices: o.indices,
+                    normals: Some(o.normals),
                 },
                 &StitchParams::default(),
             )
@@ -561,6 +562,7 @@ fn bake_piece(
                 positions: &p.pos,
                 uv1: &uv_stacked,
                 indices: &p.idx,
+                normals: Some(&p.nrm),
             },
             &StitchParams::default(),
         )
@@ -685,6 +687,7 @@ fn clean_for_quality(
         positions: &p.pos,
         uv1: &uv,
         indices: &p.idx,
+        normals: Some(&p.nrm),
     };
     stitch_with_stats(&stacked, aw, ah * pages, &geom, &StitchParams::default()).0
 }

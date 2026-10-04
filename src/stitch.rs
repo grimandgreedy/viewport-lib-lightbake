@@ -13,8 +13,9 @@
 //! Run this on the denoised atlas, before dilation: it only moves covered texels,
 //! and dilation then grows the corrected charts into the gutter as usual.
 
-/// The unwrap data [`stitch`] needs to locate seams. All three are the unwrap
-/// output arrays, index-parallel by output vertex for `positions`/`uv1`.
+/// The unwrap data [`stitch`] needs to locate seams. These are the unwrap
+/// output arrays, index-parallel by output vertex for `positions`, `uv1` and
+/// `normals`.
 pub struct StitchGeometry<'a> {
     /// Object-space position per output vertex (the unwrap's `positions`). Seams
     /// are matched by position, not vertex id: two edges that coincide in space
@@ -27,6 +28,12 @@ pub struct StitchGeometry<'a> {
     pub uv1: &'a [[f32; 2]],
     /// Triangle indices into the output vertex arrays (the unwrap's `indices`).
     pub indices: &'a [u32],
+    /// Shading normal per output vertex (the unwrap's `normals`), if known. A
+    /// seam whose two sides carry different normals at either end is a hard
+    /// edge, where the lighting really does differ, and is left alone. Without
+    /// normals, a seam is left alone where the faces on its two sides meet at
+    /// more than [`StitchParams::crease_angle`].
+    pub normals: Option<&'a [[f32; 3]]>,
 }
 
 /// Seam-stitch controls. [`StitchParams::default`] stitches firmly, spreads the
@@ -54,6 +61,10 @@ pub struct StitchParams {
     /// fully converged result. 0 runs to `iterations` (or to an absolute floor
     /// near float precision).
     pub tolerance: f32,
+    /// Without [`StitchGeometry::normals`], seams whose two faces meet at more
+    /// than this angle (radians) are treated as hard edges and not stitched.
+    /// The default is about 35 degrees.
+    pub crease_angle: f32,
 }
 
 impl Default for StitchParams {
@@ -64,6 +75,7 @@ impl Default for StitchParams {
             smoothness: 1.0,
             seam_weight: 12.0,
             tolerance: 3e-5,
+            crease_angle: 0.61,
         }
     }
 }
@@ -138,8 +150,16 @@ pub fn stitch_with_stats(
     //    the same welded edge shows up at a second UV location. So a welded edge
     //    with more than one distinct UV pair is a seam.
     use std::collections::HashMap;
-    // key: (min vkey, max vkey) -> list of (uv at min-key end, uv at max-key end)
-    let mut edges: HashMap<(u64, u64), Vec<([f32; 2], [f32; 2])>> = HashMap::new();
+    // Shading normals must match to within rounding; face normals within the
+    // crease angle.
+    let same_normal = if geom.normals.is_some() {
+        0.9995
+    } else {
+        params.crease_angle.cos()
+    };
+    // key: (min vkey, max vkey) -> one side per triangle edge: UV and normal at
+    // the min-key end, then at the max-key end.
+    let mut edges: HashMap<(u64, u64), Vec<Side>> = HashMap::new();
     for tri in geom.indices.chunks_exact(3) {
         // A triangle whose corners share one UV point (the unwrap collapses
         // degenerate and left-out triangles that way) owns no texels, so its
@@ -148,6 +168,8 @@ pub fn stitch_with_stats(
         if uv_close(uv(0), uv(1)) && uv_close(uv(0), uv(2)) {
             continue;
         }
+        let face = face_normal(geom.positions, tri);
+        let normal = |v: usize| geom.normals.map_or(face, |n| unit(n[v]));
         for e in 0..3 {
             let ia = tri[e] as usize;
             let ib = tri[(e + 1) % 3] as usize;
@@ -155,12 +177,15 @@ pub fn stitch_with_stats(
             if ka == kb {
                 continue;
             }
-            let (lo, hi, uv_lo, uv_hi) = if ka < kb {
-                (ka, kb, geom.uv1[ia], geom.uv1[ib])
+            let (lo, hi, a, b) = if ka < kb {
+                (ka, kb, ia, ib)
             } else {
-                (kb, ka, geom.uv1[ib], geom.uv1[ia])
+                (kb, ka, ib, ia)
             };
-            edges.entry((lo, hi)).or_default().push((uv_lo, uv_hi));
+            edges.entry((lo, hi)).or_default().push(Side {
+                uv: (geom.uv1[a], geom.uv1[b]),
+                normal: (normal(a), normal(b)),
+            });
         }
     }
 
@@ -175,11 +200,11 @@ pub fn stitch_with_stats(
     for (_, pairs) in &edges {
         // Distinct UV pairs (dedupe near-identical ones from the two triangles
         // sharing an in-chart edge).
-        let mut distinct: Vec<([f32; 2], [f32; 2])> = Vec::new();
-        for &p in pairs {
+        let mut distinct: Vec<&Side> = Vec::new();
+        for p in pairs {
             if !distinct
                 .iter()
-                .any(|q| uv_close(q.0, p.0) && uv_close(q.1, p.1))
+                .any(|q| uv_close(q.uv.0, p.uv.0) && uv_close(q.uv.1, p.uv.1))
             {
                 distinct.push(p);
             }
@@ -187,8 +212,12 @@ pub fn stitch_with_stats(
         if distinct.len() < 2 {
             continue;
         }
-        // Pair the first two sides (a manifold seam has exactly two).
-        let (a, b) = (distinct[0], distinct[1]);
+        // Pair the first two sides (a manifold seam has exactly two). A hard
+        // edge keeps its step: the two faces are lit differently.
+        if distinct[0].crease(distinct[1], same_normal) {
+            continue;
+        }
+        let (a, b) = (distinct[0].uv, distinct[1].uv);
         // Sample along the edge; count scales with the longer side's texel span.
         let len_a = uv_texel_len(a.0, a.1, width, height);
         let len_b = uv_texel_len(b.0, b.1, width, height);
@@ -640,6 +669,48 @@ fn bilinear_tap(
         t.1 /= wsum;
     }
     Some(taps)
+}
+
+/// One triangle's view of a welded edge: UV and normal at the lower-key end,
+/// then at the higher-key end.
+struct Side {
+    uv: ([f32; 2], [f32; 2]),
+    normal: ([f32; 3], [f32; 3]),
+}
+
+impl Side {
+    /// Whether this side and `other` meet at a hard edge: their normals at
+    /// either end have a cosine below `same`.
+    fn crease(&self, other: &Side, same: f32) -> bool {
+        let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        // A zero normal (a triangle with no area) says nothing either way.
+        let differ =
+            |a: [f32; 3], b: [f32; 3]| dot(a, a) > 0.5 && dot(b, b) > 0.5 && dot(a, b) < same;
+        differ(self.normal.0, other.normal.0) || differ(self.normal.1, other.normal.1)
+    }
+}
+
+fn face_normal(positions: &[[f32; 3]], tri: &[u32]) -> [f32; 3] {
+    let p = |k: usize| positions[tri[k] as usize];
+    let (a, b, c) = (p(0), p(1), p(2));
+    let (u, v) = (
+        [b[0] - a[0], b[1] - a[1], b[2] - a[2]],
+        [c[0] - a[0], c[1] - a[1], c[2] - a[2]],
+    );
+    unit([
+        u[1] * v[2] - u[2] * v[1],
+        u[2] * v[0] - u[0] * v[2],
+        u[0] * v[1] - u[1] * v[0],
+    ])
+}
+
+fn unit(n: [f32; 3]) -> [f32; 3] {
+    let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+    if l > 0.0 {
+        [n[0] / l, n[1] / l, n[2] / l]
+    } else {
+        [0.0, 0.0, 0.0]
+    }
 }
 
 fn uv_close(a: [f32; 2], b: [f32; 2]) -> bool {

@@ -318,6 +318,7 @@ fn clean_object(
             positions: obj.positions,
             uv1: obj.uv1,
             indices: obj.indices,
+            normals: Some(obj.normals),
         },
         &StitchParams::default(),
     );
