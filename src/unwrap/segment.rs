@@ -11,7 +11,7 @@
 //! and any chart whose projected boundary crosses itself is split in two.
 
 use super::mesh::{
-    FaceSets, NONE, Topology, area_normal, dot, len, normalise, plane_basis, segments_cross, sub,
+    FaceSets, NONE, Topology, area_normal, chart_folds, dot, len, normalise, plane_basis, sub,
 };
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BinaryHeap, HashSet};
@@ -120,6 +120,8 @@ struct Segmenter<'a> {
     face_chart: Vec<u32>,
     charts: Vec<Option<Chart>>,
     sets: FaceSets,
+    /// Non-degenerate faces around each welded vertex.
+    vertex_faces: Vec<Vec<u32>>,
 }
 
 impl<'a> Segmenter<'a> {
@@ -164,6 +166,14 @@ impl<'a> Segmenter<'a> {
             region.faces.sort_unstable();
             regions.push(region);
         }
+        let mut vertex_faces = vec![Vec::new(); positions.len()];
+        for f in 0..faces {
+            if !topo.degenerate[f] {
+                for k in 0..3 {
+                    vertex_faces[topo.weld[indices[f * 3 + k] as usize] as usize].push(f as u32);
+                }
+            }
+        }
         let mut seed_order: Vec<u32> = (0..regions.len() as u32).collect();
         seed_order.sort_by(|&a, &b| {
             regions[b as usize]
@@ -184,6 +194,7 @@ impl<'a> Segmenter<'a> {
             face_chart: vec![NONE; faces],
             charts: Vec::new(),
             sets: FaceSets::new(faces),
+            vertex_faces,
         }
     }
 
@@ -378,6 +389,9 @@ impl<'a> Segmenter<'a> {
                 (normal, all.min(facing(normal)))
             }
         };
+        if !chart.faces.is_empty() && self.folds_at(c, r, normal) {
+            return false;
+        }
 
         let mut delta = 0.0;
         let mut centre = [0.0; 3];
@@ -427,6 +441,48 @@ impl<'a> Segmenter<'a> {
             }
         }
         true
+    }
+
+    /// Whether adding region `r` to chart `c` would fold the chart's projection
+    /// onto the plane normal to `normal` at one of the region's vertices: the
+    /// projected angles of the chart's faces around that vertex would add up
+    /// to more than a full turn.
+    fn folds_at(&self, c: usize, r: u32, normal: [f32; 3]) -> bool {
+        let (t, b) = plane_basis(normal);
+        let flat = |v: usize| {
+            let p = self.positions[v];
+            [dot(p, t) as f64, dot(p, b) as f64]
+        };
+        let mut seen: Vec<u32> = Vec::new();
+        for &f in &self.regions[r as usize].faces {
+            for k in 0..3 {
+                let w = self.topo.weld[self.indices[f as usize * 3 + k] as usize];
+                if seen.contains(&w) {
+                    continue;
+                }
+                seen.push(w);
+                let mut total = 0.0f64;
+                for &g in &self.vertex_faces[w as usize] {
+                    let g = g as usize;
+                    if self.face_chart[g] != c as u32 && self.region_of[g] != r {
+                        continue;
+                    }
+                    let corner = (0..3)
+                        .find(|&j| self.topo.weld[self.indices[g * 3 + j] as usize] == w)
+                        .unwrap();
+                    let at = |j: usize| flat(self.indices[g * 3 + (corner + j) % 3] as usize);
+                    let (p, a, q) = (at(0), at(1), at(2));
+                    let (u, v) = ([a[0] - p[0], a[1] - p[1]], [q[0] - p[0], q[1] - p[1]]);
+                    total += (u[0] * v[1] - u[1] * v[0])
+                        .abs()
+                        .atan2(u[0] * v[0] + u[1] * v[1]);
+                }
+                if total > std::f64::consts::TAU + 1e-4 {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// Take the cheapest queued candidate, over all charts in `heap`, until the
@@ -639,11 +695,20 @@ impl<'a> Segmenter<'a> {
     fn boundary_crosses(&mut self, faces: &[u32], normal: [f32; 3]) -> bool {
         let (t, b) = plane_basis(normal);
         let (positions, indices) = (self.positions, self.indices);
-        let segments = self.sets.boundary(self.topo, indices, faces, |he| {
+        let flat = |he: usize| {
             let p = positions[indices[he] as usize];
             [dot(p, t) as f64, dot(p, b) as f64]
-        });
-        segments_cross(&segments)
+        };
+        let segments = self.sets.boundary(self.topo, indices, faces, flat);
+        let weld = &self.topo.weld;
+        let tris: Vec<[(u32, [f64; 2]); 3]> = faces
+            .iter()
+            .map(|&f| {
+                let he = f as usize * 3;
+                [0, 1, 2].map(|k| (weld[indices[he + k] as usize], flat(he + k)))
+            })
+            .collect();
+        chart_folds(&segments, &tris)
     }
 
     /// Split every chart whose projected boundary crosses itself, then return

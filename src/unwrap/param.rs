@@ -9,7 +9,7 @@
 //! area equals its surface area, turned into its smallest bounding box and
 //! moved to the origin.
 
-use super::mesh::{FaceSets, Topology, area_normal, dot, plane_basis, segments_cross};
+use super::mesh::{FaceSets, Topology, area_normal, chart_folds, dot, plane_basis};
 use std::collections::HashMap;
 
 /// The projection is kept when its area-weighted RMS stretch and its largest
@@ -246,7 +246,17 @@ fn boundary_crosses(chart: &Chart, topo: &Topology, indices: &[u32], sets: &mut 
         let local = chart.corners[slot[&((he / 3) as u32)] * 3 + he % 3];
         chart.uv[local as usize].map(|x| x as f64)
     });
-    segments_cross(&segments)
+    let tris: Vec<[(u32, [f64; 2]); 3]> = chart
+        .corners
+        .chunks_exact(3)
+        .map(|c| {
+            [0, 1, 2].map(|k| {
+                let v = c[k] as usize;
+                (chart.verts[v], chart.uv[v].map(|x| x as f64))
+            })
+        })
+        .collect();
+    chart_folds(&segments, &tris)
 }
 
 /// Least-squares conformal map of `chart`, starting from its current

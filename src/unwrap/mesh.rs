@@ -375,9 +375,35 @@ pub(super) struct Segment {
     pub ends: [u32; 2],
 }
 
+/// Whether a flattened chart can overlap itself, given its boundary
+/// half-edges and its triangles (corners as welded vertex and flat position).
+/// With no flipped triangle, a chart lies flat without overlap when its
+/// boundary never crosses itself and the triangle angles around every vertex
+/// add up to at most a full turn. The angle test catches folds at a vertex,
+/// where a boundary that passes through the vertex twice can cross itself
+/// without any two edges properly crossing.
+pub(super) fn chart_folds(segs: &[Segment], tris: &[[(u32, [f64; 2]); 3]]) -> bool {
+    if segments_cross(segs) {
+        return true;
+    }
+    let mut turn: HashMap<u32, f64> = HashMap::with_capacity(tris.len() * 2);
+    for t in tris {
+        for k in 0..3 {
+            let (v, p) = t[k];
+            let (a, b) = (t[(k + 1) % 3].1, t[(k + 2) % 3].1);
+            let (u, w) = ([a[0] - p[0], a[1] - p[1]], [b[0] - p[0], b[1] - p[1]]);
+            let angle = (u[0] * w[1] - u[1] * w[0])
+                .abs()
+                .atan2(u[0] * w[0] + u[1] * w[1]);
+            *turn.entry(v).or_insert(0.0) += angle;
+        }
+    }
+    turn.values().any(|&a| a > std::f64::consts::TAU + 1e-4)
+}
+
 /// Whether any two segments that share no end vertex properly cross, found
 /// through a uniform grid over their bounds.
-pub(super) fn segments_cross(segs: &[Segment]) -> bool {
+fn segments_cross(segs: &[Segment]) -> bool {
     if segs.len() < 2 {
         return false;
     }
@@ -509,6 +535,41 @@ mod tests {
         let t = topology(&p, None, &i, default_tolerance(&p), None);
         let open = t.opposite.iter().filter(|&&o| o == NONE).count();
         assert_eq!(open, 9, "the shared edge and all outer edges are open");
+    }
+
+    #[test]
+    fn a_fan_wrapping_past_a_full_turn_folds() {
+        // Five triangles round vertex 0, each spanning 90 degrees: a fan that
+        // wraps a quarter turn over itself. No edges properly cross.
+        let ring: Vec<[f64; 2]> = (0..6)
+            .map(|k| {
+                let a = k as f64 * std::f64::consts::FRAC_PI_2;
+                [a.cos(), a.sin()]
+            })
+            .collect();
+        let tri = |k: usize| {
+            [
+                (0u32, [0.0, 0.0]),
+                (k as u32 + 1, ring[k]),
+                (k as u32 + 2, ring[k + 1]),
+            ]
+        };
+        let tris: Vec<_> = (0..5).map(tri).collect();
+        let edge = |a: u32, b: u32, pa: [f64; 2], pb: [f64; 2]| Segment {
+            a: pa,
+            b: pb,
+            ends: [a, b],
+        };
+        let mut segs: Vec<Segment> = (0..5)
+            .map(|k| edge(k as u32 + 1, k as u32 + 2, ring[k], ring[k + 1]))
+            .collect();
+        segs.push(edge(0, 1, [0.0, 0.0], ring[0]));
+        segs.push(edge(6, 0, ring[5], [0.0, 0.0]));
+        assert!(chart_folds(&segs, &tris));
+        assert!(
+            !chart_folds(&segs[..3], &tris[..3]),
+            "three quarters is fine"
+        );
     }
 
     #[test]
