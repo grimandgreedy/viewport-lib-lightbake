@@ -98,14 +98,14 @@ fn main() {
         &indices,
         Some(&to_vec3(&normals)),
         RtMaterial {
-            base_colour: [0.7, 0.7, 0.7].into(),
+            base_colour: viewport_lib::Colour::srgb_rgb(0.7, 0.7, 0.7),
             ..RtMaterial::default()
         },
     );
     add_cube(&mut scene, Vec3::new(0.0, 0.0, 1.5), 0.8);
     scene.add_light(RtLight::Directional {
         direction: Vec3::new(0.3, 0.2, 1.0).normalize().to_array(),
-        colour: [3.0, 3.0, 2.8].into(),
+        colour: viewport_lib::Colour::linear_rgb(3.0, 3.0, 2.8),
     });
 
     let surfaces = TexelSurfaces {
