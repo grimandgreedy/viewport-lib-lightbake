@@ -38,7 +38,7 @@ mod unwrap_check;
 use glam::{Mat3, Mat4, Vec3};
 use viewport_lib::bake::{TexelGeometry, rasterize_texel_gbuffer};
 use viewport_lib::raytrace::{RtLight, RtMaterial, RtScene, RtSettings, TexelSurfaces, Tracer};
-use viewport_lib::{gpu, primitives};
+use viewport_lib::{Colour, gpu, primitives};
 use viewport_lib_lightbake::denoise::{DenoiseParams, denoise, dilate};
 use viewport_lib_lightbake::stitch::{StitchGeometry, StitchParams, stitch};
 use viewport_lib_lightbake::{UnwrapInput, UnwrapOptions, UnwrapResult, unwrap};
@@ -239,7 +239,7 @@ fn build_scene(p: &Placed) -> RtScene {
             idx,
             Some(&wn),
             RtMaterial {
-                base_colour: colour.into(),
+                base_colour: Colour::from_linear_rgb_array(colour),
                 roughness: 0.9,
                 ..RtMaterial::default()
             },
@@ -279,7 +279,7 @@ fn build_scene(p: &Placed) -> RtScene {
     );
     scene.add_light(RtLight::Directional {
         direction: LIGHT_DIR.normalize().to_array(),
-        colour: [2.1, 2.05, 1.9].into(),
+        colour: Colour::linear_rgb(2.1, 2.05, 1.9),
     });
     scene
 }

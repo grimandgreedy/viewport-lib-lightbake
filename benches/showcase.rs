@@ -34,7 +34,7 @@ use std::time::{Duration, Instant};
 use viewport_lib::bake::{TexelGeometry, rasterize_texel_gbuffer};
 use viewport_lib::primitives;
 use viewport_lib::raytrace::{RtLight, RtMaterial, RtScene, RtSettings, TexelSurfaces, Tracer};
-use viewport_lib::{MeshData, gpu};
+use viewport_lib::{Colour, MeshData, gpu};
 use viewport_lib_lightbake::denoise::{DenoiseParams, denoise, dilate};
 use viewport_lib_lightbake::encode::{Encoding, encode, encode_non_directional};
 use viewport_lib_lightbake::stitch::{
@@ -1125,7 +1125,7 @@ fn build_rt_scene(pieces: &[Piece]) -> RtScene {
             &p.idx,
             Some(&wn),
             RtMaterial {
-                base_colour: p.albedo.into(),
+                base_colour: Colour::from_linear_rgb_array(p.albedo),
                 roughness: 0.9,
                 ..RtMaterial::default()
             },
@@ -1133,7 +1133,7 @@ fn build_rt_scene(pieces: &[Piece]) -> RtScene {
     }
     scene.add_light(RtLight::Directional {
         direction: LIGHT_DIR.normalize().to_array(),
-        colour: [2.1, 2.05, 1.9].into(),
+        colour: Colour::linear_rgb(2.1, 2.05, 1.9),
     });
     scene
 }
