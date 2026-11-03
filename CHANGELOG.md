@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.2.0] - 2026-11-03
 
 ### Added
 - `unwrap_ignoring`: `unwrap` with a per-triangle mask of geometry to leave out
@@ -52,6 +52,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   colour sigmas, and `--dump DIR` writes the atlases for a look by eye.
 
 ### Changed
+- Depends on `viewport-lib-io` 0.9, which pairs with viewport-lib 0.23, and
+  needs Rust 1.96.1 as io 0.9 does.
 - `unwrap` is pure Rust and no longer needs a C++ compiler; the crate builds
   for wasm. Charts are grown from seeds by normal deviation and seam cost,
   flattened by plane projection or a least-squares conformal map, and packed
