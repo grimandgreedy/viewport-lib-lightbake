@@ -1,6 +1,6 @@
 [package]
 name = "viewport-lib-lightbake"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "Offline lightmap bake tools for viewport-lib: UV1 unwrap, atlas packing, denoise, seam stitching and encode"
 readme = "README.md"
@@ -15,7 +15,7 @@ rust-version = "1.96.1"
 # The neutral LightmapData the encode stage produces: a GPU-agnostic interchange
 # type shared with the importer side. default-features off keeps the file-format
 # loaders out; only the neutral data types are needed.
-viewport-lib-io = { version = "0.9", default-features = false }
+viewport-lib-io = { version = "0.10", default-features = false }
 
 # The end-to-end proof example ties this crate's unwrap to viewport-lib's texel
 # G-buffer pass and GI bake solve, so it needs the renderer (a wgpu leg + the
@@ -26,7 +26,7 @@ pollster = "0.4"
 glam = "0.30"
 
 [dev-dependencies.viewport-lib]
-version = "0.23"
+version = "0.24"
 default-features = false
 features = ["wgpu27", "bake", "raytrace"]
 

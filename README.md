@@ -61,6 +61,14 @@ before/after PPMs so the denoise is visible:
 cargo run --release --example lightmap_bake
 ```
 
+## Versions
+
+| viewport-lib-lightbake | viewport-lib-io |
+| --- | --- |
+| 0.3.0 | 0.10 |
+| 0.2.0 | 0.9 |
+| 0.1.0 | 0.3 |
+
 ## Building
 
 Pure Rust: no C++ compiler, submodules or system libraries are needed, and the
